@@ -367,6 +367,18 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _resolve_watch_sessions(
+    args: argparse.Namespace,
+) -> Tuple[Optional[Tuple[Path, ...]], Optional[Dict[str, Any]]]:
+    """Resolve target sessions; in watch mode wait gracefully if active session dir is rotating."""
+    try:
+        return _resolve_target_sessions(args), None
+    except FileNotFoundError as exc:
+        if getattr(args, "watch_interval_sec", None) is None:
+            raise
+        return None, {"status": "WAITING_ACTIVE_SESSION", "reason": str(exc)}
+
+
 def main(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -375,9 +387,9 @@ def main(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> int:
     args = _parse_args(argv)
-    sessions = _resolve_target_sessions(args)
+    sessions, _wait_summary = _resolve_watch_sessions(args)
     if not args.execute:
-        plans = [build_session_plan(s, safety_config=args.safety_config, cadence_sec=args.cadence_sec, replay_delay_ms=args.replay_delay_ms) for s in sessions]
+        plans = [build_session_plan(s, safety_config=args.safety_config, cadence_sec=args.cadence_sec, replay_delay_ms=args.replay_delay_ms) for s in (sessions or ())]
         print(json.dumps(plans[0] if (len(plans) == 1 and not args.all_completed_sessions) else {"sessions": plans}, indent=2, ensure_ascii=False))
         return 0
     if args.audit_output_root is None:
@@ -386,11 +398,15 @@ def main(
     run_stats: Dict[str, Any] = {}
     active_runner = session_runner or _build_real_session_runner(args, audit_root=audit_root, run_stats=run_stats)
     if active_runner is None:
-        print(json.dumps({"status": "BLOCKED_MISSING_REAL_INPUTS", "reason": "Real M1/M2 P5 forecast stream and S2-02 friction_median P6 bundle are not yet provisioned.", "audit_output_root": str(audit_root), "sessions_discovered": len(sessions), "replay_delay_ms": args.replay_delay_ms}, indent=2, ensure_ascii=False))
+        print(json.dumps({"status": "BLOCKED_MISSING_REAL_INPUTS", "reason": "Real M1/M2 P5 forecast stream and S2-02 friction_median P6 bundle are not yet provisioned.", "audit_output_root": str(audit_root), "sessions_discovered": len(sessions or ()), "replay_delay_ms": args.replay_delay_ms}, indent=2, ensure_ascii=False))
         return 2
     cycles, last_summary = 0, {}
     while True:
-        last_summary = _run_execute_cycle(_resolve_target_sessions(args), args=args, audit_root=audit_root, session_runner=active_runner, run_stats=run_stats)
+        cycle_sessions, wait_summary = _resolve_watch_sessions(args)
+        if cycle_sessions is None:
+            last_summary = wait_summary or {"status": "WAITING_ACTIVE_SESSION"}
+        else:
+            last_summary = _run_execute_cycle(cycle_sessions, args=args, audit_root=audit_root, session_runner=active_runner, run_stats=run_stats)
         print(json.dumps(last_summary, ensure_ascii=False), flush=True)
         cycles += 1
         if args.watch_interval_sec is None or (max_watch_cycles is not None and cycles >= max_watch_cycles):

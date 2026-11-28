@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency offline progress board generator & validator.
 
-Parses `docs/audit/P8-PROJECT-TASKS_全量任务分解台账.md` directly as the single
+Parses `docs/PROJECT_TASKS.md` directly as the single
 authoritative source of truth and produces a deterministic, self-contained
 read-only HTML control board (`docs/audit/progress_board.html`).
 """
@@ -35,7 +35,7 @@ ALGORITHM_PROTECTED_IDS = frozenset({"S3-01", "S3-02", "S3-04", "S3-05"})
 SLICE_ORDER = ("切片 1", "切片 2", "切片 3", "切片 4")
 
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(((?:[^()\\]|\\.)*(?:\([^()]*\)[^()]*)*)\)")
-_TASK_ID_RE = re.compile(r"\bS\d+-\d{2}[a-z]?\b")
+_TASK_ID_RE = re.compile(r"\b(?:S\d+|P\d+)-\d{2}[a-z]?\b")
 _MODULE_ID_RE = re.compile(r"\bM(?:10|[1-9])\b")
 
 
@@ -128,7 +128,7 @@ def _validate_dag_acyclic(tasks_by_id: Dict[str, Dict[str, Any]]) -> None:
 def load_task_ledger(
     ledger_path: Path, *, allow_arch_supplied: bool = False
 ) -> Dict[str, Any]:
-    """Parse and validate `P8-PROJECT-TASKS_全量任务分解台账.md`."""
+    """Parse and validate `PROJECT_TASKS.md` (and compatible legacy task ledgers)."""
     if not ledger_path.exists():
         raise LedgerValidationError(f"Ledger file not found: {ledger_path}")
 
@@ -187,6 +187,7 @@ def load_task_ledger(
     required_cols = {"单号", "切片", "模块归属", "任务名称", "法定文档锚点", "前置依赖", "验收标准", "当前状态"}
     tasks: List[Dict[str, Any]] = []
     tasks_by_id: Dict[str, Dict[str, Any]] = {}
+    slices_seen: List[str] = [s for s in SLICE_ORDER]
 
     for table in task_tables:
         if not table:
@@ -203,8 +204,10 @@ def load_task_ledger(
                 raise LedgerValidationError(f"Duplicate task ID: '{tid}'")
 
             slice_name = _strip_md(row["切片"])
-            if slice_name not in SLICE_ORDER:
-                raise LedgerValidationError(f"Task {tid} has unknown slice '{slice_name}'")
+            if not slice_name:
+                raise LedgerValidationError(f"Task {tid} missing slice name")
+            if slice_name not in slices_seen:
+                slices_seen.append(slice_name)
 
             status = _strip_md(row["当前状态"])
             if status not in ALLOWED_TASK_STATES:
@@ -309,7 +312,7 @@ def load_task_ledger(
         "ledger_file": ledger_path.name,
         "source_sha256": source_sha256,
         "steps_to_live": steps_to_live,
-        "slices": list(SLICE_ORDER),
+        "slices": slices_seen,
         "modules": modules,
         "tasks": tasks,
         "stations": stations,
@@ -431,7 +434,7 @@ def render_html(data: Dict[str, Any]) -> str:
   /* View B: Slice Swimlanes */
   .legend {{ font-size: 12px; color: var(--muted); margin-bottom: 10px; display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }}
   .legend-dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: middle; }}
-  .lanes {{ display: grid; grid-template-columns: repeat(4, minmax(250px, 1fr)); gap: 12px; overflow-x: auto; }}
+  .lanes {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 12px; overflow-x: auto; }}
   .lane {{ background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px; min-height: 360px; }}
   .lane-head {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--border); font-weight: 700; font-size: 14px; }}
   .task-card {{
@@ -477,7 +480,7 @@ def render_html(data: Dict[str, Any]) -> str:
       <div>
         <h1>Poly Way2 · 全量工程进度管控看板<span class="readonly-pill">OFFLINE · READ-ONLY · ZERO MANUAL STATE</span></h1>
       </div>
-      <div class="meta-line">唯一事实源: P8-PROJECT-TASKS v1.0 ｜ 源校验 SHA256: {short_sha}</div>
+      <div class="meta-line">唯一事实源: {html.escape(data["ledger_file"])} ｜ 源校验 SHA256: {short_sha}</div>
     </div>
     <div class="kpi-row" id="kpi-row">
       <div class="kpi"><div class="kpi-label">离实钱步数</div><div class="kpi-val">{steps} 步</div></div>
@@ -492,7 +495,7 @@ def render_html(data: Dict[str, Any]) -> str:
   <div class="controls">
     <div class="tabs">
       <button class="tab-btn active" data-view="modules">按模块十宫格 (M1–M10)</button>
-      <button class="tab-btn" data-view="slices">按切片泳道 × 依赖高亮 (切片 1–4)</button>
+      <button class="tab-btn" data-view="slices">按切片 / 阶段泳道 × 依赖高亮</button>
       <button class="tab-btn" data-view="actions">编码中 / 阻塞 / 待批清单</button>
     </div>
     <div class="filters">
@@ -584,7 +587,7 @@ def render_html(data: Dict[str, Any]) -> str:
       <div class="kpi"><div class="kpi-label">待用户批准节点</div><div class="kpi-val" style="color:var(--amber)">${{pending}} 项</div></div>
       <div class="kpi"><div class="kpi-label">算法四单（编码中 / 设计中）</div><div class="kpi-val" style="color:#22d3ee">${{activeAlgo}} 项</div></div>
       <div class="kpi"><div class="kpi-label">BLOCKED / READY</div><div class="kpi-val">${{blocked}} / ${{ready}}</div></div>
-      <div class="kpi"><div class="kpi-label">四切片完成分布</div><div class="kpi-val" style="font-size:13px;margin-top:6px">${{esc(sliceHtml)}}</div></div>
+      <div class="kpi"><div class="kpi-label">各阶段 / 切片完成分布</div><div class="kpi-val" style="font-size:13px;margin-top:6px">${{esc(sliceHtml)}}</div></div>
     `;
   }}
 
@@ -795,7 +798,7 @@ def render_html(data: Dict[str, Any]) -> str:
     el.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
         <h2 style="margin:0;font-size:15px">主线审视记录（每计划点一行 · 增补式登记）</h2>
-        <span style="font-size:12px;color:var(--muted)">来源: P8-PROJECT-TASKS §4（只追不改）</span>
+        <span style="font-size:12px;color:var(--muted)">来源: ${{esc(DATA.ledger_file || "PROJECT_TASKS.md")}} §4（只追不改）</span>
       </div>
       <table>
         <thead><tr><th style="width:140px">日期</th><th style="width:38%">当轮优先级排序</th><th>依据</th></tr></thead>
@@ -857,7 +860,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ledger",
         type=Path,
-        default=Path("docs/audit/P8-PROJECT-TASKS_全量任务分解台账.md"),
+        default=Path("docs/PROJECT_TASKS.md"),
         help="Path to the authoritative task ledger markdown.",
     )
     parser.add_argument(

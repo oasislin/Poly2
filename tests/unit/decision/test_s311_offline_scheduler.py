@@ -746,3 +746,58 @@ def test_cli_explicit_m5_m9_flags_and_multi_bin_open_claims(tmp_path: Path) -> N
             reports=reps, bins=bins, now_utc=datetime(2026, 11, 26, 6, 5, tzinfo=timezone.utc), bankroll=mgr, raw_claims=claims,
         )
     assert n_settled == 2 and mgr.snapshot_state().held_total_usd == Decimal("0") and mgr.snapshot_state().conservation_residual_usd == Decimal("0")
+
+
+def test_watch_mode_survives_transient_missing_active_session_on_rotation(tmp_path: Path, capsys) -> None:
+    from scripts.run_s311_offline_scheduler import main as cli_main
+
+    t0 = datetime(2026, 11, 28, 0, 5, 47, tzinfo=timezone.utc)
+    rec_root = tmp_path / "recordings"
+    passive_root = rec_root / "PASSIVE_RECORD" / "2026-11-28"
+    passive_root.mkdir(parents=True)
+    # Cycle 1: latest_session.json points to transitional sid not yet created on disk
+    (rec_root / "latest_session.json").write_text(
+        json.dumps({"session_id": "rec-20261128T000547Z-5af6e9"}), encoding="utf-8"
+    )
+    audit_out = tmp_path / "audit_logs"
+    runner_calls = []
+
+    def _sleep_and_appear(_sec: float) -> None:
+        # Before cycle 2, rotation stabilizes onto rec-20261128T000841Z-0381d9
+        new_dir = passive_root / "rec-20261128T000841Z-0381d9"
+        _write_p13_session(new_dir, t0 + timedelta(minutes=3))
+        (rec_root / "latest_session.json").write_text(
+            json.dumps({"session_id": "rec-20261128T000841Z-0381d9"}), encoding="utf-8"
+        )
+
+    def _stub_runner(sess_dir: Path, pending: Tuple[datetime, ...], _out: Path) -> int:
+        runner_calls.append((sess_dir.name, len(pending)))
+        return len(pending)
+
+    rc = cli_main(
+        [
+            "--active-session",
+            "--recordings-root", str(rec_root),
+            "--audit-output-root", str(audit_out),
+            "--execute",
+            "--watch-interval-sec", "60",
+        ],
+        session_runner=_stub_runner,
+        max_watch_cycles=2,
+        sleep_fn=_sleep_and_appear,
+    )
+    assert rc == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+    assert len(lines) == 2
+    assert lines[0]["status"] == "WAITING_ACTIVE_SESSION"
+    assert "rec-20261128T000547Z-5af6e9" in lines[0]["reason"]
+    assert lines[1]["status"] == "OK"
+    assert lines[1]["processed_sessions"] == 1
+    assert runner_calls == [("rec-20261128T000841Z-0381d9", 2)]
+
+    # Single-shot (no --watch-interval-sec) must still fail closed with FileNotFoundError
+    (rec_root / "latest_session.json").write_text(
+        json.dumps({"session_id": "rec-missing"}), encoding="utf-8"
+    )
+    with pytest.raises(FileNotFoundError, match="rec-missing"):
+        cli_main(["--active-session", "--recordings-root", str(rec_root), "--dry-run-plan"])

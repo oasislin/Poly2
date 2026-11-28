@@ -16,7 +16,7 @@ from scripts.render_progress_board import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-REAL_LEDGER = REPO_ROOT / "docs/audit/P8-PROJECT-TASKS_全量任务分解台账.md"
+REAL_LEDGER = REPO_ROOT / "docs/PROJECT_TASKS.md"
 REAL_BOARD = REPO_ROOT / "docs/audit/progress_board.html"
 
 
@@ -56,9 +56,10 @@ def test_real_ledger_covers_all_modules_slices_and_guardrails() -> None:
     assert by_id["S3-08"]["status"] == "DONE"
     assert by_id["S3-13"]["status"] == "DONE"
 
-    assert len(data["mainline_reviews"]) == 1
+    assert len(data["mainline_reviews"]) >= 1
     assert data["mainline_reviews"][0]["date"] == "2026-11-19"
     assert "算法四单设计" in data["mainline_reviews"][0]["priority"]
+    assert data["mainline_reviews"][-1]["date"] == "2026-11-28"
 
     # Zero external CDN or network asset dependencies inside rendered HTML
     html_text = render_html(data)
