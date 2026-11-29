@@ -802,3 +802,78 @@ def test_watch_mode_survives_transient_missing_active_session_on_rotation(tmp_pa
     )
     with pytest.raises(FileNotFoundError, match="rec-missing"):
         cli_main(["--active-session", "--recordings-root", str(rec_root), "--dry-run-plan"])
+
+
+def test_replay_restart_before_watermark_flush_deduplicates_p1_and_p3(tmp_path: Path) -> None:
+    from src.bankroll.manager import BankrollAccountManager
+    from src.bankroll.models import BankrollConfig
+    from src.bankroll.recovery import recover_bankroll_and_claims_from_audit
+    from src.execution.paper_safety_gate import PaperSafetyGate
+    from src.execution.stub_generator import build_p4_v11_stub_envelope
+    from src.prediction.discrete_bin_engine import BinProbV11
+    from src.prediction.forecast_distribution_engine import ForecastDistributionSnapshotV11
+
+    t_dec = datetime(2026, 11, 25, 18, 0, 0, tzinfo=timezone.utc)
+    p13_dir = tmp_path / "p13_dedup"
+    p13_dir.mkdir(parents=True)
+    e1, _ = build_p4_v11_stub_envelope(
+        session_id="rec-exec18", seq_id=1, frame_seq=1, token_id="tok-y",
+        market_id="mkt-1", condition_id="c1", station_id="KORD", target_date="2026-11-25",
+        bin_label="58-59°F", outcome="YES", regime="two_sided", recv_ts_utc=t_dec,
+        asks=((0.25, 20.0), (0.28, 300.0)), bids=((0.22, 100.0),),
+    )
+    e2, _ = build_p4_v11_stub_envelope(
+        session_id="rec-exec18", seq_id=2, frame_seq=2, token_id="tok-y",
+        market_id="mkt-1", condition_id="c1", station_id="KORD", target_date="2026-11-25",
+        bin_label="58-59°F", outcome="YES", regime="two_sided", recv_ts_utc=t_dec + timedelta(milliseconds=160),
+        asks=((0.26, 400.0),), bids=((0.22, 100.0),),
+    )
+    (p13_dir / "p13_book_stream_KORD.jsonl").write_text(e1.to_json_line() + "\n" + e2.to_json_line() + "\n", encoding="utf-8")
+    fc = ForecastDistributionSnapshotV11(
+        "p5.v1.1", "fc-dedup-1", t_dec - timedelta(hours=1), "KORD", t_dec.date(), "TMAX", 24, 12.0,
+        datetime(2026, 11, 26, 6, 0, 0, tzinfo=timezone.utc), "mh", 58.5, 2.0, "gaussian", None, None,
+        True, True, False, None, None,
+        (BinProbV11("le_57F", "57°F or below", None, 57, 0.15), BinProbV11("58-59F", "58-59°F", 58, 59, 0.70), BinProbV11("ge_60F", "60°F or higher", 60, None, 0.15)),
+        0.0,
+    )
+    target = OfflineScheduleTarget("KORD", "2026-11-25", "58-59F", "58-59°F", "mkt-1", "tok-y")
+    policy = _sample_policy(t_dec)
+    audit_dir = tmp_path / "audit_dedup"
+    ledger_path = tmp_path / "paper_usage.json"
+    gate = PaperSafetyGate(max_single_order_usd=Decimal("100"), max_daily_cumulative_usd=Decimal("250"), ledger_path=ledger_path)
+
+    sink1 = [None]
+    mgr1 = BankrollAccountManager(BankrollConfig("dedup", "PAPER", policy.policy_version, policy.config_hash), p19_sink=lambda e: sink1[0](e) if sink1[0] else None)
+    cfg = OfflineSchedulerConfig(
+        p13_session_dir=p13_dir, audit_output_root=audit_dir, orig_session_id="rec-exec18",
+        replay_delay_ms=0, enable_p18_matching=True, enable_m9_settlement=False,
+    )
+    s1 = run_s311_offline_schedule(
+        cfg, exec_config=default_stub_trading_config(), policy_bundle=policy, forecasts=[fc],
+        targets=[target], quota_provider=mgr1, clock_ticks=(t_dec,),
+        p19_sink_setter=lambda fn: sink1.__setitem__(0, fn), paper_safety_gate=gate,
+    )
+    assert s1.ordered_count == 1 and s1.filled_count == 1
+    p3_before = next(audit_dir.rglob("p3_execution_attempts.jsonl")).read_text(encoding="utf-8").splitlines()
+    usage_before = json.loads(ledger_path.read_text(encoding="utf-8"))
+
+    # Simulate crash BEFORE watermark updated: recover & replay same tick_utc
+    rec = recover_bankroll_and_claims_from_audit(audit_dir, execution_mode="PAPER")
+    sink2 = [None]
+    mgr2 = BankrollAccountManager(BankrollConfig("dedup", "PAPER", policy.policy_version, policy.config_hash), p19_sink=lambda e: sink2[0](e) if sink2[0] else None)
+    mgr2.restore_from_audit_history(
+        open_held_by_market=rec.open_held_by_market, open_fee_by_market=rec.open_fee_by_market,
+        total_fee_paid_usd=rec.total_fee_paid_usd, realized_pnl_by_station=rec.realized_pnl_by_station,
+        settled_attempt_ids=rec.settled_attempt_ids, settled_p15_ids=rec.settled_p15_ids,
+        tier_pool_usd=rec.tier_pool_usd, light_status=rec.light_status,
+    )
+    gate2 = PaperSafetyGate(max_single_order_usd=Decimal("100"), max_daily_cumulative_usd=Decimal("250"), ledger_path=ledger_path)
+    s2 = run_s311_offline_schedule(
+        cfg, exec_config=default_stub_trading_config(), policy_bundle=policy, forecasts=[fc],
+        targets=[target], quota_provider=mgr2, clock_ticks=(t_dec,),
+        p19_sink_setter=lambda fn: sink2.__setitem__(0, fn), paper_safety_gate=gate2,
+        open_claims=rec.open_claims, seen_decision_ids=set(rec.seen_decision_ids), seen_attempt_ids=set(rec.seen_attempt_ids),
+    )
+    assert s2.decisions_logged == 0 and s2.p3_logged == 0 and s2.filled_count == 0
+    assert len(next(audit_dir.rglob("p3_execution_attempts.jsonl")).read_text(encoding="utf-8").splitlines()) == len(p3_before)
+    assert json.loads(ledger_path.read_text(encoding="utf-8")) == usage_before

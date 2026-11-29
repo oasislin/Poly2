@@ -155,3 +155,58 @@ def test_restart_recovers_bankroll_balance_open_claims_and_settles_next_day(tmp_
     assert mgr2.conservation_residual_usd == Decimal("0")
     p9_obj = json.loads(next(audit_dir.rglob("p9_settlement_truths.jsonl")).read_text(encoding="utf-8").splitlines()[-1])
     assert p9_obj["winning_bin_id"] == "58-59F"
+
+
+def test_recovery_multi_market_p9_net_pnl_and_seen_id_collection(tmp_path: Path) -> None:
+    from src.audit.audit_logger import AsyncAuditLogger
+    from src.decision.engine import ScanDecisionEvent
+    from src.execution.executor import ExecutionAttemptLog
+    from src.settlement.m9_settler import P9SettlementTruthRecord
+
+    audit_dir = tmp_path / "audit_multi"
+    t0 = datetime(2026, 11, 25, 14, 0, tzinfo=timezone.utc)
+    t_settle = datetime(2026, 11, 26, 7, 0, tzinfo=timezone.utc)
+    with AsyncAuditLogger(audit_dir, execution_mode="PAPER") as log:
+        for did, mkt, bid in (("d-a", "mkt-a", "YES"), ("d-b", "mkt-b", "NO")):
+            log.log_p1_scan_decision(ScanDecisionEvent(
+                schema_version="p1.v3", decision_id=did, session_id="s-1", execution_mode="PAPER",
+                scan_ts_utc=t0, scan_clock="PRICE_CLOCK", station_id="KMIA", target_date="2026-11-25",
+                target_type="TMAX", market_id=mkt, bin_id=bid, token_id="tok", forecast_id="MISSING_FORECAST",
+                book_frame_ref=1, tau_hours=8.0, model_hash="mh", config_hash="ch", policy_version="p6",
+                policy_overdue=False, scaler_policy_id="id", scaler_provisional=True, scaler_provenance="TEST",
+                light_status="GREEN", p16_event_id=None, best_ask_price=0.4, best_ask_edge=0.1, m_threshold=0.04,
+                w_tau=0.5, s_edge=0.5, b_budget_usd=100.0, held_usd=0.0, g_cap_usd=25.0, headroom_d=25.0,
+                target_slice_usd=5.0, decision_outcome="ORDERED", degradation_reason=None,
+            ))
+        att_a = ExecutionAttemptLog(
+            "p3.v1", "att-a", "d-a", "k-a", "s-1", "PAPER", "REPLAY_P13", 1, 150, "KMIA", "mkt-a", "tok", "mh", "ch",
+            t0, Decimal("0.4"), Decimal("0.4"), Decimal("50"), "IOC_FAK", Decimal("0.45"), Decimal("10"), Decimal("4.00"),
+            t0, t0, "FILLED", None, Decimal("10"), Decimal("4.00"), Decimal("0.40"), Decimal("0.10"), Decimal("1"), Decimal("0"), Decimal("0"), (),
+        )
+        att_b = ExecutionAttemptLog(
+            "p3.v1", "att-b", "d-b", "k-b", "s-1", "PAPER", "REPLAY_P13", 2, 150, "KMIA", "mkt-b", "tok", "mh", "ch",
+            t0, Decimal("0.4"), Decimal("0.4"), Decimal("50"), "IOC_FAK", Decimal("0.45"), Decimal("10"), Decimal("4.00"),
+            t0, t0, "FILLED", None, Decimal("10"), Decimal("4.00"), Decimal("0.40"), Decimal("0.10"), Decimal("1"), Decimal("0"), Decimal("0"), (),
+        )
+        log.log_p3_execution_attempt(att_a)
+        log.log_p3_execution_attempt(att_a)  # duplicate replay write
+        log.log_p3_execution_attempt(att_b)
+        for sid, mkt, did in (("p9-a", "mkt-a", "d-a"), ("p9-b", "mkt-b", "d-b")):
+            log.log_p9_settlement_truth(P9SettlementTruthRecord(
+                schema_version="p9.v2", settlement_id=sid, settled_ts_utc=t_settle, session_id="s-1",
+                execution_mode="PAPER", station_id="KMIA", station_timezone="America/New_York",
+                target_date="2026-11-25", target_type="TMAX", market_id=mkt, winning_bin_id="YES",
+                oracle_source="AWC_ROUTINE_METAR", oracle_source_tier="PRIMARY",
+                day_start_utc=t0, settle_close_utc=t0 + timedelta(hours=10), revision_lock_ts_utc=t_settle,
+                qualifying_obs_count=10, speci_excluded_count=0, cor_included_count=0, post_lock_cor_ignored_count=0,
+                settled_temp_f_exact=Decimal("75"), settled_temp_f_int=75, fallback_to_lowest_bin=False,
+                settled_decision_ids=(did,),
+            ))
+    rec = recover_bankroll_and_claims_from_audit(audit_dir, execution_mode="PAPER")
+    # d-a bought YES & won (+10 - 4 = +6 gross, +5.90 net); d-b bought NO & lost (0 - 4 = -4 gross, -4.10 net)
+    assert rec.realized_pnl_by_station["KMIA"] == Decimal("2.00")
+    assert rec.settled_fee_by_station["KMIA"] == Decimal("0.20")
+    assert rec.net_realized_pnl_by_station["KMIA"] == Decimal("1.80")
+    assert set(rec.settled_p15_ids.keys()) == {"p9-a", "p9-b"}
+    assert {"d-a", "d-b"} <= rec.seen_decision_ids
+    assert {"att-a", "att-b"} <= rec.seen_attempt_ids

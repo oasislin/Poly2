@@ -475,6 +475,14 @@ class BankrollAccountManager:
             self._realized_pnl_by_station.get(event.station_id, Decimal("0")) + pnl
         )
         self._settled_p15_ids[event.settlement_id] = pnl
+        self._emit_p19(
+            ts_utc=event.settled_ts_utc,
+            event_type="FILL_SETTLE_CONVERSION",
+            station_id=event.station_id,
+            related_ref_id=event.settlement_id,
+            reason=f"P15_SETTLEMENT:{event.market_id}",
+            station_pnl_override=float(self._realized_pnl_by_station[event.station_id]),
+        )
         self._reconcile_gates_after_pnl(
             station_id=event.station_id,
             ts_utc=event.settled_ts_utc,

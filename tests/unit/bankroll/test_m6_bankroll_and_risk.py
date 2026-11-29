@@ -340,6 +340,22 @@ def test_p14_fee_paid_conservation_and_cost_basis() -> None:
         )
 
 
+def test_p15_settlement_emits_p19_settlement_event() -> None:
+    t0 = datetime(2026, 11, 23, 12, 0, 0, tzinfo=timezone.utc)
+    mgr, events = _make_manager(initial_pool_usd=Decimal("2000.00"))
+    assert mgr.freeze_for_order(FreezeRequest("dec-s1", "idem-s1", "KORD", "mkt-s1", "tok-s1", Decimal("25.00"), t0)).accepted
+    mgr.settle_order_fill(
+        FillSettleLoopback("dec-s1", "att-s1", "KORD", "mkt-s1", Decimal("20.00"), "FILLED", t0 + timedelta(seconds=1), fee_paid_usd=Decimal("0.40"))
+    )
+    pnl = mgr.apply_p15_settlement(P15SettlementEvent("settle-p19-1", "KORD", "mkt-s1", Decimal("30.00"), t0 + timedelta(hours=4)))
+    assert pnl == Decimal("10.00")
+    assert events[-1].event_type == "FILL_SETTLE_CONVERSION"
+    assert events[-1].related_ref_id == "settle-p19-1"
+    assert events[-1].reason == "P15_SETTLEMENT:mkt-s1"
+    assert events[-1].station_realized_pnl_usd == 10.0
+    assert events[-1].free_usd_after == 2009.6
+
+
 def test_bankroll_and_decision_ast_function_length_under_50_lines() -> None:
     ge_50: list[tuple[str, str, int]] = []
     targets = (

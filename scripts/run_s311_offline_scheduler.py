@@ -219,6 +219,8 @@ def _build_real_session_runner(
         args, p5_dir, policy_bundle, exec_cfg, quota_mgr,
         recovered.seen_p17_ids, recovered.settled_p9_keys, sink_ref, run_stats,
         open_claims=recovered.open_claims,
+        seen_decision_ids=set(recovered.seen_decision_ids),
+        seen_attempt_ids=set(recovered.seen_attempt_ids),
     )
 
 
@@ -229,6 +231,18 @@ def _build_paper_safety_gate(args: argparse.Namespace) -> Optional[PaperSafetyGa
     return PaperSafetyGate.from_config_path(args.safety_config, ledger_path=ledger_path)
 
 
+def _accumulate_run_stats(run_stats: Dict[str, Any], summary: Any) -> None:
+    for key, cnt in summary.outcome_counts:
+        oc = run_stats.setdefault("outcomes", {})
+        oc[key] = oc.get(key, 0) + cnt
+    for key, cnt in summary.degradation_counts:
+        dc = run_stats.setdefault("degradations", {})
+        dc[key] = dc.get(key, 0) + cnt
+    run_stats["p3_logged"] = run_stats.get("p3_logged", 0) + summary.p3_logged
+    run_stats["p9_logged"] = run_stats.get("p9_logged", 0) + summary.p9_logged
+    run_stats["filled_count"] = run_stats.get("filled_count", 0) + summary.filled_count
+
+
 def _make_runner_fn(
     args: argparse.Namespace, p5_dir: Path, policy_bundle: Any,
     exec_cfg: TradingExecutionConfig, quota_mgr: BankrollAccountManager,
@@ -236,8 +250,12 @@ def _make_runner_fn(
     sink_ref: List[Optional[Callable[[Any], None]]], run_stats: Dict[str, Any],
     *,
     open_claims: Optional[Dict[Tuple[str, str, str], Dict[str, MarketPositionClaim]]] = None,
+    seen_decision_ids: Optional[Set[str]] = None,
+    seen_attempt_ids: Optional[Set[str]] = None,
 ) -> Callable[[Path, Tuple[datetime, ...], Path], int]:
     metar_src, claims = LiveAwcMetarAdapter(), (open_claims if open_claims is not None else {})
+    dec_seen = seen_decision_ids if seen_decision_ids is not None else set()
+    att_seen = seen_attempt_ids if seen_attempt_ids is not None else set()
     hb_sec = float(getattr(args, "p1_no_depth_heartbeat_sec", 900.0))
     p1_throttle = _P1NoDepthThrottle(hb_sec) if hb_sec > 0 else None
     allow_resting = bool(getattr(args, "allow_resting_book_fallback", True))
@@ -262,17 +280,10 @@ def _make_runner_fn(
             metar_source=metar_src, settled_keys=settled_p9, open_claims=claims,
             p19_sink_setter=lambda fn: sink_ref.__setitem__(0, fn), p1_throttle=p1_throttle,
             matcher=matcher, adaptive_gate=adaptive_gate, paper_safety_gate=paper_gate,
+            seen_decision_ids=dec_seen, seen_attempt_ids=att_seen,
         )
         seen_p17.update(fc.forecast_id for fc in causal_fc)
-        for key, cnt in summary.outcome_counts:
-            oc = run_stats.setdefault("outcomes", {})
-            oc[key] = oc.get(key, 0) + cnt
-        for key, cnt in summary.degradation_counts:
-            dc = run_stats.setdefault("degradations", {})
-            dc[key] = dc.get(key, 0) + cnt
-        run_stats["p3_logged"] = run_stats.get("p3_logged", 0) + summary.p3_logged
-        run_stats["p9_logged"] = run_stats.get("p9_logged", 0) + summary.p9_logged
-        run_stats["filled_count"] = run_stats.get("filled_count", 0) + summary.filled_count
+        _accumulate_run_stats(run_stats, summary)
         return summary.decisions_logged
     return _runner
 
