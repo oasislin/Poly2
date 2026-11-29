@@ -908,6 +908,7 @@ def _render_decision_cards_section(
             ver_by_id.get(str(r.get("decision_id") or "")),
             tz_mode=tz_mode,
             default_open=(idx < auto_open_n),
+            fee_mode=getattr(model, "fee_mode", "net"),
         )
         for idx, r in enumerate(shown)
     ) or '<div class="empty">当前筛选条件下暂无符合的决策或成交记录。</div>'
@@ -941,7 +942,7 @@ def render_decision_detail_html(
     else:
         settle_index = build_settlement_index(model.settlement_rows)
         ver = model.consistency_report.chain_verifications.get(decision_id) if model.consistency_report else None
-        card_html = render_decision_story_card(row, find_settlement_for_decision(row, settle_index), ver, tz_mode=tz_mode, default_open=True)
+        card_html = render_decision_story_card(row, find_settlement_for_decision(row, settle_index), ver, tz_mode=tz_mode, default_open=True, fee_mode=getattr(model, "fee_mode", "net"))
         inner = (
             '<div class="card ticker-bar" aria-label="风险参数面板">'
             f'<div><strong>单笔因果全链路详情</strong> · <code>{esc(decision_id)}</code></div>'

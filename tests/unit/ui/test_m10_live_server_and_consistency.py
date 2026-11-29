@@ -762,6 +762,13 @@ def test_live_server_dual_ruler_bjt_and_target_date_filtering(tmp_path: Path) ->
         with urllib.request.urlopen(base + "?target_date=2026-11-27&fee=net", timeout=5) as r1:
             h_td = r1.read().decode("utf-8")
         assert "+$2.93" in h_td and "dec-b27" in h_td and "dec-b28b" in h_td and "dec-d2-own" not in h_td
+        assert "已结算 +$5.96" in h_td and "已结算 -$2.02" in h_td and "已结算 -$1.01" in h_td
+        with urllib.request.urlopen(base + "decision?id=dec-b28a&target_date=2026-11-27&fee=net", timeout=5) as rd1:
+            hd1 = rd1.read().decode("utf-8")
+        assert "本单结算" in hd1 and "-$2.02" in hd1 and "共 3 笔汇总" in hd1 and "$-" not in hd1
+        with urllib.request.urlopen(base + "decision?id=dec-b28a&target_date=2026-11-27&fee=gross", timeout=5) as rd2:
+            hd2 = rd2.read().decode("utf-8")
+        assert "-$2.00" in hd2 and "共 3 笔汇总" in hd2
         with urllib.request.urlopen(base + "?target_date=2026-11-27&fee=gross", timeout=5) as r2:
             h_td_g = r2.read().decode("utf-8")
         assert "+$3.00" in h_td_g and "dec-d2-own" not in h_td_g

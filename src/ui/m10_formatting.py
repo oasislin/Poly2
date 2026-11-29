@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import html
 from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
@@ -252,6 +253,21 @@ def find_settlement_for_decision(
     if cand is not None and not (cand.get("settled_decision_ids") or ()):
         return cand
     return None
+
+
+def compute_decision_settlement(
+    row: Mapping[str, Any],
+    settle_row: Mapping[str, Any],
+    fee_mode: FeeMode = "net",
+) -> Tuple[Decimal, Decimal, Decimal]:
+    """Compute `(payout_usd, cost_usd, pnl_usd)` strictly for one decision order."""
+    shares = Decimal(str(row.get("filled_shares") or 0))
+    filled = Decimal(str(row.get("filled_usd") or 0))
+    fee = Decimal(str(row.get("fee_paid_usd") or 0))
+    win_bin = settle_row.get("winning_bin_id")
+    payout = shares if (shares > Decimal("0") and row.get("bin_id") == win_bin) else Decimal("0")
+    cost = filled if fee_mode == "gross" else (filled + fee)
+    return payout, cost, payout - cost
 
 
 def dedup_by_key(records: Sequence[Mapping[str, Any]], key_field: str) -> Tuple[Dict[str, Any], ...]:

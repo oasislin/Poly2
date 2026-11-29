@@ -95,7 +95,11 @@ def _build_chain_steps(
     p9_ts = settle_row.get("settled_ts_utc") if settle_row else None
     p3_txt = f"{len(attempts)} attempt(s)" + (f" / final={attempts[-1].get('terminal_status')}" if attempts else "")
     p19_txt = f"{len(chain.p19_records)} event(s)" + (f" ({chain.p19_records[-1].get('event_type')})" if chain.p19_records else "")
-    p9_txt = f"win={settle_row.get('winning_bin_id')} pnl=${settle_row.get('realized_pnl_usd')}" if settle_row else "PENDING_P9"
+    if settle_row:
+        mkt_p = _to_dec(settle_row.get("realized_pnl_usd")) or _ZERO
+        p9_txt = f"win={settle_row.get('winning_bin_id')} mkt_pnl={'-' if mkt_p < _ZERO else ''}${abs(mkt_p)}"
+    else:
+        p9_txt = "PENDING_P9"
     return (
         ("① P17 预测生成", str(p17_ts or "-"), f"forecast_id={p1.get('forecast_id') or '-'}"),
         ("② P13 盘口帧", str(p13_pl.get("recv_ts_utc") or "-"), f"frame_seq={p1.get('book_frame_ref') or '-'}"),

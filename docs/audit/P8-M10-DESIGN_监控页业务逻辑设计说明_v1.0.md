@@ -287,5 +287,8 @@ daily_ledger_path JSON ──────▶ _read_daily_used_readonly() ──�
 5. **双时钟筛选架构（`UTC+8 北京操作日` vs `target_date 盘口当地日`，`2026-11-29` 已对齐 `v1.3`）**：
    - **尺子一（投资操作时钟，`UTC+8`）**：[`resolve_view_window`](../../src/ui/m10_live_cache.py) 默认按 `Asia/Shanghai (00:00~24:00 +08)` 将 `period`（`today`/`week`/`month`/`year`）与 `date=YYYY-MM-DD`（`指定北京日(+08)`）折算为跨两相邻 UTC 目录的精确时间窗 `[start_utc, end_utc)`，通过 `_apply_utc_ts_window` 过滤 `P1`/`P3`/`P19`/`P9`；若窗口内有跨日刚结算的 `P9`，由 `_collect_settled_backfill_chains` 回溯其前日买单成本（经 `settlement_backfill_chains` 传给 `_build_settlement_rows`），在不污染当日下单表的前提下确保已实现盈亏成本完整。
    - **尺子二（盘口气象时钟，`target_date`）**：[`scripts/serve_m10_live.py`](../../scripts/serve_m10_live.py) 与 `_render_live_controls_html` 新增纯 `<a>` 参数 `target_date=ALL|YYYY-MM-DD`；选定具体 `target_date` 时自动扫齐 `[target_date - 1, target_date, target_date + 1]` 三个相邻 UTC 目录，经 `_apply_target_date_scope` 严格保留该当地盘口日全部早鸟单、跨零点单及结算真值并彻底隔离次日预售盘；专测见 [`test_live_server_dual_ruler_bjt_and_target_date_filtering`](../../tests/unit/ui/test_m10_live_server_and_consistency.py)。
+6. **单笔订单真实结算展示与子盘口汇总对照（方案 A，`2026-11-29` 已对齐）**：
+   - 新增 [`compute_decision_settlement`](../../src/ui/m10_formatting.py) 按单笔 `filled_shares`、`filled_usd`、`fee_paid_usd` 与 `P9.winning_bin_id` 计算该笔交易自身的 `payout - cost = pnl`（随 `fee=net|gross` 口径切换）；
+   - 主页订单列表（[`_render_unified_order_row`](../../src/ui/m10_cards.py) / `_render_recent_filled_row`）、决策卡标题徽章与 `/decision` 详情页第 ⑥ 格（[`_render_p9_stage_box`](../../src/ui/m10_cards.py)）主结果均展示**本单自身独立结算**，并在第 ⑥ 格下方小字附注所属子盘口 `共 N 笔汇总` 对照行（规范显示 `-$...`，消除同盘口多单误读为单笔总亏）。
 
 

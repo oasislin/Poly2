@@ -9,9 +9,11 @@ from urllib.parse import urlencode
 
 from src.ui.m10_consistency import ChainTimelineVerification, M10ConsistencyReport, render_chain_timeline_html
 from src.ui.m10_formatting import (
+    FeeMode,
     SettlementLookupIndex,
     TimezoneMode,
     build_settlement_index,
+    compute_decision_settlement,
     describe_decision_plain,
     describe_heartbeat_text,
     describe_watchdog_freshness,
@@ -299,7 +301,8 @@ def render_unified_orders_table(
     safe_p = max(1, min(total_pages, int(page)))
     page_rows = all_matched[(safe_p - 1) * page_size : safe_p * page_size] if page_size is not None else all_matched
     settle_index = build_settlement_index(model.settlement_rows)
-    trs = "\n".join(_render_unified_order_row(r, settle_index, tz_mode, base_params) for r in page_rows)
+    fee_mode = getattr(model, "fee_mode", "net")
+    trs = "\n".join(_render_unified_order_row(r, settle_index, tz_mode, base_params, fee_mode) for r in page_rows)
     pager = render_pagination_bar(base_params, page=safe_p, total_pages=total_pages, total_items=total_n, anchor="#recent-filled-table")
     body = (
         f'{pager}<div class="table-scroll"><table><thead><tr>'
@@ -323,6 +326,7 @@ def _render_unified_order_row(
     settle_index: SettlementLookupIndex,
     tz_mode: TimezoneMode,
     base_params: Optional[Mapping[str, str]],
+    fee_mode: FeeMode = "net",
 ) -> str:
     st_id = str(r.get("station_id") or "")
     dec_id = str(r.get("decision_id") or "")
@@ -330,7 +334,7 @@ def _render_unified_order_row(
     has_fill = Decimal(str(r.get("filled_shares") or 0)) > _ZERO
     s = find_settlement_for_decision(r, settle_index) if has_fill else None
     if s is not None:
-        pnl = Decimal(str(s.get("realized_pnl_usd") or 0))
+        _, _, pnl = compute_decision_settlement(r, s, fee_mode)
         settle_cell = f'<span class="pill {"pill-win" if pnl >= _ZERO else "pill-loss"}">已结算 {_fmt_signed_usd(pnl)}</span>'
     else:
         settle_cell = '<span class="pill pill-pending">待结算</span>' if has_fill else '<span class="muted">-</span>'
@@ -372,7 +376,8 @@ def render_recent_filled_table(
     safe_p = max(1, page)
     page_rows = filled[(safe_p - 1) * page_size : safe_p * page_size] if page_size is not None else filled
     settle_index = build_settlement_index(model.settlement_rows)
-    trs = "\n".join(_render_recent_filled_row(r, settle_index, tz_mode, shown_ids=shown_ids, base_params=base_params) for r in page_rows)
+    fee_mode = getattr(model, "fee_mode", "net")
+    trs = "\n".join(_render_recent_filled_row(r, settle_index, tz_mode, shown_ids=shown_ids, base_params=base_params, fee_mode=fee_mode) for r in page_rows)
     pager = render_pagination_bar(base_params, page=min(safe_p, total_pages), total_pages=total_pages, total_items=total_f, anchor="#recent-filled-table")
     if page_rows:
         body = (
@@ -400,12 +405,13 @@ def _render_recent_filled_row(
     *,
     shown_ids: Optional[set[str]] = None,
     base_params: Optional[Mapping[str, str]] = None,
+    fee_mode: FeeMode = "net",
 ) -> str:
     st_id = str(r.get("station_id") or "")
     dec_id = str(r.get("decision_id") or "")
     s = find_settlement_for_decision(r, settle_index)
     if s is not None:
-        pnl = Decimal(str(s.get("realized_pnl_usd") or 0))
+        _, _, pnl = compute_decision_settlement(r, s, fee_mode)
         settle_cell = f'<span class="pill {"pill-win" if pnl >= _ZERO else "pill-loss"}">已结算 {_fmt_signed_usd(pnl)}</span>'
     else:
         settle_cell = '<span class="pill pill-pending">待结算</span>'
@@ -549,6 +555,7 @@ def render_decision_story_card(
     *,
     tz_mode: TimezoneMode = "both",
     default_open: bool = False,
+    fee_mode: FeeMode = "net",
 ) -> str:
     """Render one expandable order/decision story card with 6-step causal stepper."""
     badge_txt, badge_cls, why_txt = describe_decision_plain(row)
@@ -560,9 +567,10 @@ def render_decision_story_card(
     replay_tag = f' <span class="pill pill-info">mode={esc(replay_mode)}</span>' if replay_mode else ""
     pnl_pill = ""
     if settle_row is not None:
-        pnl_d = Decimal(str(settle_row.get("realized_pnl_usd") or 0))
+        has_fill = Decimal(str(row.get("filled_shares") or 0)) > _ZERO
+        pnl_d = compute_decision_settlement(row, settle_row, fee_mode)[2] if has_fill else Decimal(str(settle_row.get("realized_pnl_usd") or 0))
         pnl_pill = f' <span class="pill {"pill-win" if pnl_d >= _ZERO else "pill-loss"}">结算 {_fmt_signed_usd(pnl_d)}</span>'
-    body = _render_card_stage_boxes(row, settle_row) + render_chain_timeline_html(chain_ver, station_id=st_id, tz_mode=tz_mode) + _render_raw_meta_drawer(row)
+    body = _render_card_stage_boxes(row, settle_row, fee_mode=fee_mode) + render_chain_timeline_html(chain_ver, station_id=st_id, tz_mode=tz_mode) + _render_raw_meta_drawer(row)
     dec_anchor = esc(row.get("decision_id") or "")
     return (
         f'<details id="dec-{dec_anchor}" class="{card_cls}"{open_attr}><summary>'
@@ -576,7 +584,30 @@ def render_decision_story_card(
     )
 
 
-def _render_card_stage_boxes(row: Mapping[str, Any], settle_row: Optional[Mapping[str, Any]]) -> str:
+def _render_p9_stage_box(row: Mapping[str, Any], settle_row: Optional[Mapping[str, Any]], fee_mode: FeeMode) -> str:
+    if settle_row is None:
+        return f"<div>结算状态: PENDING_P9 ({esc(_UNPERSISTED)})</div>"
+    mkt_pnl = Decimal(str(settle_row.get("realized_pnl_usd") or 0))
+    mkt_pnl_txt = f"-${abs(mkt_pnl)}" if mkt_pnl < _ZERO else f"${mkt_pnl}"
+    cnt = int(settle_row.get("matched_decision_count") or 1)
+    hdr = (
+        f"<div>settlement_id: <code>{esc(settle_row.get('settlement_id'))}</code></div>"
+        f"<div>winning_bin_id=<strong>{esc(settle_row.get('winning_bin_id'))}</strong> | settled_temp_f_int={_fmt_cell(settle_row.get('settled_temp_f_int'), suffix=' °F')}</div>"
+    )
+    if Decimal(str(row.get("filled_shares") or 0)) > _ZERO:
+        d_pay, d_cost, d_pnl = compute_decision_settlement(row, settle_row, fee_mode)
+        pill_cls = "pill-win" if d_pnl >= _ZERO else "pill-loss"
+        box_bg = "#ecfdf5;border-left:3px solid #059669" if d_pnl >= _ZERO else "#fef2f2;border-left:3px solid #dc2626"
+        return (
+            hdr
+            + f'<div style="margin:6px 0 4px;padding:6px 9px;border-radius:5px;background:{box_bg};font-weight:700">'
+            + f'本单结算: payout=${esc(d_pay)} - cost=${esc(d_cost)} = <span class="pill {pill_cls}" style="font-size:13px;font-weight:700">{esc(_fmt_signed_usd(d_pnl))}</span></div>'
+            + f'<div class="note-muted" style="margin:2px 0 0">所属子盘口 {esc(row.get("bin_id"))} (mkt={esc(row.get("market_id"))} · 共 {cnt} 笔汇总): payout=${esc(settle_row.get("payout_usd"))} - cost=${esc(settle_row.get("cost_basis_usd"))} = realized_pnl={esc(mkt_pnl_txt)}</div>'
+        )
+    return hdr + f"<div>本单未成交 ($0) · 所属子盘口(共 {cnt} 笔汇总): payout=${esc(settle_row.get('payout_usd'))} - cost=${esc(settle_row.get('cost_basis_usd'))} = <strong>realized_pnl={esc(mkt_pnl_txt)}</strong></div>"
+
+
+def _render_card_stage_boxes(row: Mapping[str, Any], settle_row: Optional[Mapping[str, Any]], *, fee_mode: FeeMode = "net") -> str:
     w, pe, sz = row.get("weather_stage") or {}, row.get("prob_edge_stage") or {}, row.get("sizing_stage") or {}
     p13 = row.get("p13_book_stage")
     if p13:
@@ -590,14 +621,7 @@ def _render_card_stage_boxes(row: Mapping[str, Any], settle_row: Optional[Mappin
         )
     else:
         p13_body = f"<div>P13 盘口帧: 暂无对应快照 (book_frame_ref={esc(row.get('book_frame_ref') or '-')})</div>"
-    if settle_row is not None:
-        p9_body = (
-            f"<div>settlement_id: <code>{esc(settle_row.get('settlement_id'))}</code></div>"
-            f"<div>winning_bin_id=<strong>{esc(settle_row.get('winning_bin_id'))}</strong> | settled_temp_f_int={_fmt_cell(settle_row.get('settled_temp_f_int'), suffix=' °F')}</div>"
-            f"<div>payout=${esc(settle_row.get('payout_usd'))} - cost=${esc(settle_row.get('cost_basis_usd'))} = <strong>realized_pnl=${esc(settle_row.get('realized_pnl_usd'))}</strong></div>"
-        )
-    else:
-        p9_body = f"<div>结算状态: PENDING_P9 ({esc(_UNPERSISTED)})</div>"
+    p9_body = _render_p9_stage_box(row, settle_row, fee_mode)
     return (
         '<div class="stage-grid">'
         f'<div class="stage-box"><h3>① 决策时点天气 (P17)</h3><div>瞬时观测温: {_fmt_cell(w.get("latest_obs_temp_f"), suffix=" °F")} (源={_fmt_cell(w.get("obs_source_mode"))})</div>'
