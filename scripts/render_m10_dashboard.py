@@ -33,6 +33,7 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--station-id", type=str, default=None, help="Optional station_id filter.")
     parser.add_argument("--target-type", choices=("ALL", "TMAX", "TMIN"), default="ALL", help="Optional target_type filter.")
     parser.add_argument("--tz", choices=("both", "bjt", "station"), default="both", help="Timezone display mode.")
+    parser.add_argument("--fee", choices=("net", "gross"), default="net", help="Fee PnL/cost basis display mode (default: net).")
     parser.add_argument("--p13-root", type=Path, default=None, help="Optional P13 recordings root.")
     parser.add_argument("--model-hash", type=str, default=None, help="Optional explicit model hash.")
     parser.add_argument("--model-unfrozen", action="store_true", help="Mark model freeze badge as UNFROZEN instead of default FROZEN.")
@@ -62,6 +63,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         model_frozen=not args.model_unfrozen,
         alerts_status_path=args.alerts_status,
         target_type=None if args.target_type == "ALL" else args.target_type,
+        fee_mode=args.fee,
     )
     html_text = render_m10_dashboard_html(model, tz_mode=args.tz)
     out_resolved.parent.mkdir(parents=True, exist_ok=True)

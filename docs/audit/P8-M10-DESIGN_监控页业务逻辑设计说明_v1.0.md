@@ -1,6 +1,6 @@
 # P8-M10-DESIGN：M10 监控页业务逻辑设计说明（`v1.0`）
 
-- **版本状态注记**：`v1.1`（`2026-11-24` `v1.0` 初建；`2026-11-27` 已对齐 `Batch 2b` 浅色股票终端 UI 改版与懒加载多维筛选；`2026-11-28` 补齐 `/decision` 独立详情页、卡片 1/4 双口径防误导展示及 `_derive_model_hash` 现行实态对齐；`2026-11-29` `v1.1` 追加 `§11` 对齐 `#193` 跨会话结算查找实态并登记 `#194` `fee=net|gross` 手续费口径切换需求规格；历史 `§1–§10` 原文保持冻结不回改）
+- **版本状态注记**：`v1.3`（`2026-11-24` `v1.0` 初建；`2026-11-27` 已对齐 `Batch 2b` 浅色股票终端 UI 改版与懒加载多维筛选；`2026-11-28` 补齐 `/decision` 独立详情页、卡片 1/4 双口径防误导展示及 `_derive_model_hash` 现行实态对齐；`2026-11-29` `v1.1` 追加 `§11`；`2026-11-29` `v1.2` 对齐 `#191` / `#194` / `#195`；`2026-11-29` `v1.3` 对齐双时钟筛选——`UTC+8` 北京日操作窗口与 `target_date` 盘口当地日全周期过滤；历史 `§1–§10` 原文保持冻结不回改）
 - **治理与任务编号**：`P8-M10-DESIGN`｜对应交付任务：**`S3-10`**（`M10` 前台管理界面 `v1`）｜派工单：**`P8-WO-20261123-M10-DOC-DESIGN-v2`**
 - **法定锚点**：[`项目方案 (v3.0) §8.1 M10`](../项目方案和执行文档/项目方案%20(v3.0)：Polymarket%20温度市场量化投注系统.md#81-模块地图m1m10-十模块静态架构--2026-11-18-当前决策)、[`P8-T2-M7-LOGGING v1.1 §2.2/§2.7/§3.2`](P8-T2-M7-LOGGING_日志与审计协议规格_v1.0.md#32-p10m7--m10-前台只读视图兼容约束与正式查询契约v11--s2-04-正文冻结)、[`P8-PROJECT-TASKS v2.5 §2 S3-10`](P8-PROJECT-TASKS_全量任务分解台账.md)
 - **命名与新建文档准入依据（[`项目编号与命名规范 v1.1 §6.5 / §9`](../项目编号与命名规范_20261021.md#6-现役衍生编号与文件--工单命名总表v11-新增)）**：
@@ -267,19 +267,25 @@ daily_ledger_path JSON ──────▶ _read_daily_used_readonly() ──�
 
 ---
 
-## §11 `2026-11-29` 增量演进与待实现需求规格（已对齐 `v1.1`：`#193` 实态与 `#194` 手续费口径开关）
+## §11 `2026-11-29` 增量演进与实现锚点（已对齐 `v1.2`：`#191` / `#193` / `#194` / `#195` 前端实态）
 
-> 遵循历史段落冻结规则，本节追加记录 `2026-11-29` 新增的跨会话结算查找现行实态与 `M10` 手续费展示口径切换规格；本节严格遵守 `§4` 三层只读安全防线，绝不写回 `M7` / `P19` / 网关账本。
+> 遵循历史段落冻结规则，本节追加记录 `2026-11-29` 落地的跨会话结算查找、手续费口径切换开关、`attempt_id`/`decision_id` 前端幂等去重及单站盘口日限适配现行实态；本节严格遵守 `§4` 三层只读安全防线，绝不写回 `M7` / `P19` / 网关账本。
 
 1. **跨会话 `P9 settled_decision_ids` 查找现行实态（对应 [`#193`](https://github.com/oasislin/Poly2/issues/193) `CLOSED`，已随 `a422ef7` 落地）**：
    - `§2.5`、`§5` 与 `§8.2` 原先依赖含 `session_id` 的五元组匹配，在 `00:05Z` 录盘日切后会导致跨会话 `P9` 无法关联前序 `session_id` 成交；
    - 现已由 [`SettlementLookupIndex`](../../src/ui/m10_formatting.py)（`build_settlement_index` / `find_settlement_for_decision`）统一接管：优先按 `decision_id in settled_decision_ids`（`P9 p9.v2` / `P15 v1.1` 显式外键）精确绑定，仅当 `settled_decision_ids` 为空（历史 `p9.v1` 记录）时回退至**不含 `session_id`** 的四元组 `(station_id, target_date, target_type, market_id)`，二级聚合卡 `_build_city_date_aggregations` 亦同步按四元组核算。
-2. **手续费扣除显示口径切换开关规格（对应 [`#194`](https://github.com/oasislin/Poly2/issues/194) `OPEN`，待前端开发实现）**：
-   - **URL 查询开关与默认值**：在 [`scripts/serve_m10_live.py`](../../scripts/serve_m10_live.py) 与 [`scripts/render_m10_dashboard.py`](../../scripts/render_m10_dashboard.py) 筛选控制条新增纯 `<a>` 超链接参数 `fee`，枚举值为 `net`（**默认**）与 `gross`（保持零 JS / 零表单边界）：
-     - **`fee=net`（默认，显示扣除手续费后净口径）**：`投入成本 = filled_usd + fee_paid_usd`，`已实现净盈亏 = payout_usd - (filled_usd + fee_paid_usd)`；
-     - **`fee=gross`（毛口径 / 不含手续费）**：`毛投入 = filled_usd`，`已实现毛盈亏 = payout_usd - filled_usd`，并在卡片 2 副行旁注本区间累计已扣手续费便于核对。
-   - **渲染隔离约束**：`fee` 参数仅作用于 `M10` 视图展示层聚合与文案标注，不得改动卡片 1 对接 `P19` 真实含费现金流的计算，也不得回写任何原始审计或网关账本文件。
-3. **重复 `attempt_id` 幂等去重缺陷说明（对应 [`#195`](https://github.com/oasislin/Poly2/issues/195) `OPEN`）**：
-   - 经对账核实，`2026-11-27/p3_execution_attempts.jsonl` 第 `372–377` 行因重放未写新水印前重启导致 `3` 条 `attempt_id` 被重复写入两遍；后端 [`recovery.py`](../../src/bankroll/recovery.py) 按 `attempt_id` 去重，`M10` 当前按行遍历未去重导致卡片 2 与卡片 1 产生可量化偏差，属幂等缺陷（Bug，独立于 `#194` `fee=net|gross` 口径开关之外）。
+2. **手续费扣除显示口径切换开关（对应 [`#194`](https://github.com/oasislin/Poly2/issues/194) 前端实现已落地）**：
+   - **URL 查询开关与默认值**：在 [`scripts/serve_m10_live.py`](../../scripts/serve_m10_live.py)（`_serve_query_kwargs` 解析 `fee=net|gross`）、[`src/ui/m10_live_cache.py`](../../src/ui/m10_live_cache.py)（`_FEE_MODES` / `_render_live_controls_html` 纯 `<a>` 链接）与 [`scripts/render_m10_dashboard.py`](../../scripts/render_m10_dashboard.py)（`--fee net|gross`）新增口径参数，默认 `fee=net`：
+     - **`fee=net`（默认，扣费后净口径）**：`投入成本 = filled_usd + fee_paid_usd`，`已实现净盈亏 = payout_usd - (filled_usd + fee_paid_usd)`；
+     - **`fee=gross`（毛口径 / 不含手续费）**：`毛投入 = filled_usd`，`已实现毛盈亏 = payout_usd - filled_usd`，并在卡片 2 副行旁注本区间累计已扣手续费，城市持仓与 PnL 曲线标题同步标示当前 `Net`/`Gross` 口径。
+   - **渲染隔离约束**：`M10DashboardModel` 始终保留净额字段 `net_realized_pnl_usd` 与 `net_unsettled_exposure_usd`，确保卡片 1（[`_render_kpi_cash_and_pnl`](../../src/ui/m10_cards.py)）对接 `P19` 真实含费现金流及核验项 5（[`_eval_settlement_reconciliation`](../../src/ui/m10_consistency.py)）始终以真实含费净账为准，不随 `fee` 开关漂移。
+3. **重复 `attempt_id` / `decision_id` 前端幂等去重（对应 [`#195`](https://github.com/oasislin/Poly2/issues/195) 前端部分已落地）**：
+   - 经对账核实，`2026-11-27/p3_execution_attempts.jsonl` 第 `372–377` 行曾因重放窗口重复写入 `3` 条同 `attempt_id` 记录；
+   - 现已由 [`dedup_p3_records`](../../src/ui/m10_formatting.py) 与 [`dedup_by_key`](../../src/ui/m10_formatting.py) 在三处只读消费入口同步守卫：[`_collect_all_streams`](../../src/ui/m10_live_cache.py)（实时缓存收集 `p3` 按 `attempt_id` / `p19` 按 `event_id` 去重）、[`_dedup_session_view`](../../src/ui/m10_view.py)（`_dedup_joined_chains` 合并链并去重）、以及 [`src/ui/m10_consistency.py`](../../src/ui/m10_consistency.py)（1/3/4 号核验消费去重后的 `P3` 记录）；对应端到端单测见 [`test_m10_dedup_duplicate_attempt_id_and_decision_id_and_fee_switch`](../../tests/unit/ui/test_m10_live_server_and_consistency.py)。
+4. **`PAPER` 单站单盘口日限与 6 城 `$6,000` 池适配（对应 [`#191`](https://github.com/oasislin/Poly2/issues/191)，已随 `a422ef7` 落地）**：
+   - [`_resolve_paper_ledger`](../../src/ui/m10_view.py) 只读读取 `data/gateway/paper_daily_usage.json`（按 `station_id|target_date` 校验 `$250` 单站单盘口日限），[`_resolve_tier_pool_usd`](../../src/ui/m10_cards.py) 兜底对齐 `Decimal("6000")`，[`_SAFETY_GATE_REASONS`](../../src/ui/m10_formatting.py) 补齐 `SAFETY_GATE_SINGLE_ORDER_EXCEEDED` 与 `SAFETY_GATE_DAILY_LIMIT_EXCEEDED` 中文译文。
+5. **双时钟筛选架构（`UTC+8 北京操作日` vs `target_date 盘口当地日`，`2026-11-29` 已对齐 `v1.3`）**：
+   - **尺子一（投资操作时钟，`UTC+8`）**：[`resolve_view_window`](../../src/ui/m10_live_cache.py) 默认按 `Asia/Shanghai (00:00~24:00 +08)` 将 `period`（`today`/`week`/`month`/`year`）与 `date=YYYY-MM-DD`（`指定北京日(+08)`）折算为跨两相邻 UTC 目录的精确时间窗 `[start_utc, end_utc)`，通过 `_apply_utc_ts_window` 过滤 `P1`/`P3`/`P19`/`P9`；若窗口内有跨日刚结算的 `P9`，由 `_collect_settled_backfill_chains` 回溯其前日买单成本（经 `settlement_backfill_chains` 传给 `_build_settlement_rows`），在不污染当日下单表的前提下确保已实现盈亏成本完整。
+   - **尺子二（盘口气象时钟，`target_date`）**：[`scripts/serve_m10_live.py`](../../scripts/serve_m10_live.py) 与 `_render_live_controls_html` 新增纯 `<a>` 参数 `target_date=ALL|YYYY-MM-DD`；选定具体 `target_date` 时自动扫齐 `[target_date - 1, target_date, target_date + 1]` 三个相邻 UTC 目录，经 `_apply_target_date_scope` 严格保留该当地盘口日全部早鸟单、跨零点单及结算真值并彻底隔离次日预售盘；专测见 [`test_live_server_dual_ruler_bjt_and_target_date_filtering`](../../tests/unit/ui/test_m10_live_server_and_consistency.py)。
 
 

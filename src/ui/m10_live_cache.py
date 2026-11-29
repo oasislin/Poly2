@@ -23,7 +23,15 @@ from src.audit.p10_reader import (
     read_verified_jsonl_file,
 )
 from src.execution.clob_gateway import DEFAULT_GATEWAY_CONFIG_PATH, ExecutionMode
-from src.ui.m10_formatting import TimezoneMode, esc, get_station_display_name
+from src.ui.m10_formatting import (
+    FeeMode,
+    TimezoneMode,
+    dedup_by_key,
+    dedup_p3_records,
+    esc,
+    get_station_display_name,
+    parse_utc_ts,
+)
 from src.ui.m10_p13_cache import IncrementalP13Lookup
 from src.ui.m10_theme import build_live_poll_script
 from src.ui.m10_view import build_m10_dashboard_model_from_view, render_decision_detail_html, render_m10_dashboard_html
@@ -34,6 +42,7 @@ _PERIOD_LABELS = (("today", "今日"), ("week", "近7日"), ("month", "本月"),
 _TARGET_TYPES = (("ALL", "全部标的"), ("TMAX", "最高温 TMAX"), ("TMIN", "最低温 TMIN"))
 _ACTIONS = (("p3", "有下单尝试(成交置顶)"), ("filled", "仅已成交"), ("actionable", "有信号动作"), ("all", "全部扫描"))
 _TZ_MODES = (("both", "北京+站点双显"), ("bjt", "仅北京时间"), ("station", "优先站点当地"))
+_FEE_MODES = (("net", "扣费后净额 (Net)"), ("gross", "未扣费毛额 (Gross)"))
 
 
 @dataclass
@@ -279,34 +288,30 @@ class IncrementalAuditCache:
         return None
 
     def build_live_view(
-        self,
-        query: P10Query,
-        *,
-        only_actionable: bool = True,
-        limit: int = 50,
-        target_type: Optional[str] = None,
-        action_filter: Optional[str] = None,
+        self, query: P10Query, *, only_actionable: bool = True, limit: int = 50,
+        target_type: Optional[str] = None, action_filter: Optional[str] = None,
+        utc_ts_window: Optional[Tuple[datetime, datetime]] = None,
     ) -> Tuple[P10SessionView, Dict[str, Any]]:
         """Build a full-window-accurate `P10SessionView` with lazy directory loading."""
         del limit  # Pagination happens in card rendering so KPIs/city/PnL stay exact.
         avail_dates = self.list_available_dates()
-        selected_dates = [d.name for d in _iter_date_dirs(self.audit_root / query.execution_mode, query)]
-        extras = _compute_extra_streams(avail_dates, selected_dates)
+        dir_query = P10Query(execution_mode=query.execution_mode, date_range=query.date_range, session_id=query.session_id, station_id=query.station_id, target_date=None)
+        selected_dates = [d.name for d in _iter_date_dirs(self.audit_root / dir_query.execution_mode, dir_query)]
+        extras = _compute_extra_streams(avail_dates, selected_dates, include_backfill=utc_ts_window is not None)
         self.refresh(target_dates=selected_dates, extra_streams=extras)
         if not selected_dates:
-            empty_view = P10SessionView(query.execution_mode, "NO_AUDIT_RECORDS", "NONE", "PENDING_P9", (), (), (), (), (), (), 0, (), 0, 0)
-            return empty_view, self._build_meta(avail_dates, (), query, target_type, 0, {})
-
+            empty_view = P10SessionView(dir_query.execution_mode, "NO_AUDIT_RECORDS", "NONE", "PENDING_P9", (), (), (), (), (), (), 0, (), 0, 0)
+            return empty_view, self._build_meta(avail_dates, (), dir_query, target_type, 0, {})
         effective_action = action_filter or ("actionable" if only_actionable else "all")
-        by_stream, corrupts, tails = _collect_all_streams(
-            self, selected_dates, avail_dates, query, include_recent_p1=(effective_action == "all")
+        by_stream, corrupts, tails, backfill_chains = _collect_scoped_streams(
+            self, selected_dates, avail_dates, dir_query, include_recent_p1=(effective_action == "all"),
+            target_date_filter=query.target_date, utc_ts_window=utc_ts_window,
         )
         matched_valid = sum(len(v) for v in by_stream.values())
-        p13_index = self._p13_cache.lookup_for_p1(by_stream["p1"])
-        chains, missing_fk = _build_join_chains(by_stream, p13_index)
+        chains, missing_fk = _build_join_chains(by_stream, self._p13_cache.lookup_for_p1(by_stream["p1"]))
         status: RenderStatus = "DEGRADED_CORRUPT_LINES" if corrupts else ("NO_AUDIT_RECORDS" if matched_valid == 0 else "OK")
         view = P10SessionView(
-            execution_mode=query.execution_mode, render_status=status,
+            execution_mode=dir_query.execution_mode, render_status=status,
             tail_status="CONCURRENT_TAIL_SKIPPED" if tails > 0 else "NONE",
             settlement_status="READY" if by_stream.get("p9") else "PENDING_P9",
             p1_events=by_stream["p1"], p3_events=by_stream["p3"], p12_ledgers=by_stream["p12"],
@@ -314,8 +319,10 @@ class IncrementalAuditCache:
             valid_lines=matched_valid, corrupt_lines=tuple(corrupts),
             partial_tail_skipped_lines=tails, missing_forecast_fk_count=missing_fk, p9_events=by_stream.get("p9", ()),
         )
-        total_p1, outcomes = self._p1_totals(selected_dates, station_id=query.station_id, target_type=target_type)
-        return view, self._build_meta(avail_dates, selected_dates, query, target_type, total_p1, outcomes)
+        total_p1, outcomes = _compute_window_p1_totals(self, selected_dates, by_stream["p1"], dir_query.station_id, target_type, exact_only=(query.target_date is not None))
+        meta = self._build_meta(avail_dates, selected_dates, dir_query, target_type, total_p1, outcomes)
+        meta["settlement_backfill_chains"] = backfill_chains
+        return view, meta
 
     def _build_meta(
         self, avail_dates: Tuple[str, ...], selected_dates: Sequence[str], query: P10Query,
@@ -330,7 +337,12 @@ class IncrementalAuditCache:
         }
 
 
-def _compute_extra_streams(avail_dates: Sequence[str], selected_dates: Sequence[str]) -> List[Tuple[str, AuditStreamName]]:
+def _compute_extra_streams(
+    avail_dates: Sequence[str],
+    selected_dates: Sequence[str],
+    *,
+    include_backfill: bool = False,
+) -> List[Tuple[str, AuditStreamName]]:
     extras: List[Tuple[str, AuditStreamName]] = []
     if avail_dates and avail_dates[-1] not in selected_dates:
         extras.append((avail_dates[-1], "p19"))
@@ -341,43 +353,169 @@ def _compute_extra_streams(avail_dates: Sequence[str], selected_dates: Sequence[
                 extras.append((prev_day, "p17"))
             next_day = (date.fromisoformat(selected_dates[-1]) + timedelta(days=1)).isoformat()
             if next_day in avail_dates and next_day not in selected_dates:
-                extras.append((next_day, "p9"))
+                for strm in ("p9", "p1", "p3", "p19", "p17"):
+                    extras.append((next_day, strm))
+            if include_backfill:
+                for dname in [d for d in avail_dates if d < selected_dates[0]][-2:]:
+                    extras.extend(((dname, "p1"), (dname, "p3")))
         except Exception:
             pass
     return extras
 
 
-def _collect_all_streams(
-    cache: IncrementalAuditCache, selected_dates: Sequence[str], avail_dates: Sequence[str],
-    query: P10Query, *, include_recent_p1: bool,
-) -> Tuple[Dict[AuditStreamName, Tuple[Dict[str, Any], ...]], List[CorruptLineRecord], int]:
+def _ts_in_window(raw_ts: Any, start_utc: datetime, end_utc: datetime) -> bool:
+    dt = parse_utc_ts(raw_ts)
+    return dt is not None and start_utc <= dt < end_utc
+
+
+def _apply_target_date_scope(
+    by_stream: Dict[AuditStreamName, Tuple[Dict[str, Any], ...]],
+    target_date: str,
+) -> None:
+    p1 = tuple(r for r in by_stream["p1"] if str(r.get("target_date") or "") == target_date)
+    p9 = tuple(r for r in by_stream["p9"] if str(r.get("target_date") or "") == target_date)
+    kept_dec_ids = {str(r.get("decision_id") or "") for r in p1 if r.get("decision_id")} | {
+        str(did) for r9 in p9 for did in (r9.get("settled_decision_ids") or ()) if did
+    }
+    p3 = tuple(r for r in dedup_p3_records(by_stream["p3"]) if str(r.get("decision_id") or "") in kept_dec_ids)
+    kept_refs = (
+        kept_dec_ids
+        | {str(r.get("attempt_id") or "") for r in p3 if r.get("attempt_id")}
+        | {str(r9.get("settlement_id") or "") for r9 in p9 if r9.get("settlement_id")}
+    )
+    p19 = tuple(r for r in dedup_by_key(by_stream["p19"], "event_id") if str(r.get("related_ref_id") or "") in kept_refs)
+    kept_fc = {
+        str(r.get("forecast_id") or "")
+        for r in p1
+        if isinstance(r.get("forecast_id"), str) and not str(r.get("forecast_id")).startswith("MISSING")
+    }
+    by_stream["p1"], by_stream["p9"], by_stream["p3"], by_stream["p19"] = p1, p9, p3, p19
+    by_stream["p17"] = tuple(r for r in by_stream["p17"] if str(r.get("forecast_id") or "") in kept_fc)
+
+
+def _collect_settled_backfill_chains(
+    cache: IncrementalAuditCache,
+    avail_dates: Sequence[str],
+    selected_dates: Sequence[str],
+    query: P10Query,
+    p9_records: Sequence[Mapping[str, Any]],
+) -> Tuple[Any, ...]:
+    if not p9_records or not selected_dates:
+        return ()
+    need_decs = {str(d) for r in p9_records for d in (r.get("settled_decision_ids") or ()) if d}
+    need_scopes = {
+        (str(r.get("station_id") or ""), str(r.get("target_date") or ""), str(r.get("target_type") or ""), str(r.get("market_id") or ""))
+        for r in p9_records if not (r.get("settled_decision_ids") or ())
+    }
+    lookback = [d for d in avail_dates if d <= selected_dates[-1]][-4:]
+    p1_raw, _, _ = cache._collect_stream("p1", lookback, query, include_recent_p1=False)
+    matched_p1 = tuple(
+        r for r in dedup_by_key(p1_raw, "decision_id")
+        if str(r.get("decision_id") or "") in need_decs
+        or (str(r.get("station_id") or ""), str(r.get("target_date") or ""), str(r.get("target_type") or ""), str(r.get("market_id") or "")) in need_scopes
+    )
+    if not matched_p1:
+        return ()
+    m_ids = {str(r.get("decision_id") or "") for r in matched_p1 if r.get("decision_id")}
+    p3_raw, _, _ = cache._collect_stream("p3", lookback, query, include_recent_p1=False)
+    matched_p3 = tuple(r for r in dedup_p3_records(p3_raw) if str(r.get("decision_id") or "") in m_ids)
+    chains, _ = _build_join_chains({"p1": matched_p1, "p3": matched_p3, "p17": (), "p19": (), "p12": (), "p9": ()}, {})
+    return chains
+
+
+def _apply_utc_ts_window(
+    by_stream: Dict[AuditStreamName, Tuple[Dict[str, Any], ...]],
+    start_utc: datetime,
+    end_utc: datetime,
+) -> None:
+    p1_raw = by_stream["p1"]
+    p3_raw = dedup_p3_records(by_stream["p3"])
+    p3_win = [r for r in p3_raw if _ts_in_window(r.get("final_ts_utc") or r.get("submit_ts_utc"), start_utc, end_utc)]
+    p3_win_ids = {str(r.get("decision_id") or "") for r in p3_win if r.get("decision_id")}
+    p1 = tuple(r for r in p1_raw if _ts_in_window(r.get("scan_ts_utc"), start_utc, end_utc) or str(r.get("decision_id") or "") in p3_win_ids)
+    p1_ids = {str(r.get("decision_id") or "") for r in p1 if r.get("decision_id")}
+    p3 = tuple(r for r in p3_raw if _ts_in_window(r.get("final_ts_utc") or r.get("submit_ts_utc"), start_utc, end_utc) or str(r.get("decision_id") or "") in p1_ids)
+    by_stream["p1"], by_stream["p3"] = p1, p3
+    by_stream["p19"] = tuple(r for r in dedup_by_key(by_stream["p19"], "event_id") if _ts_in_window(r.get("event_ts_utc"), start_utc, end_utc))
+    by_stream["p9"] = tuple(r for r in by_stream["p9"] if _ts_in_window(r.get("settled_ts_utc"), start_utc, end_utc))
+
+
+def _collect_scoped_streams(
+    cache: IncrementalAuditCache,
+    selected_dates: Sequence[str],
+    avail_dates: Sequence[str],
+    query: P10Query,
+    *,
+    include_recent_p1: bool,
+    target_date_filter: Optional[str] = None,
+    utc_ts_window: Optional[Tuple[datetime, datetime]] = None,
+) -> Tuple[Dict[AuditStreamName, Tuple[Dict[str, Any], ...]], List[CorruptLineRecord], int, Tuple[Any, ...]]:
     by_stream: Dict[AuditStreamName, Tuple[Dict[str, Any], ...]] = {}
-    corrupts: List[CorruptLineRecord] = []
-    tails = 0
+    corrupts, tails = [], 0
     for strm in STREAM_FILENAMES:
         recs, corr, t = cache._collect_stream(strm, selected_dates, query, include_recent_p1=include_recent_p1)
         corrupts.extend(corr)
         tails += t
         if strm == "p1":
             recs = _dedup_p1_bounded(recs, p3_recs=())
+        elif strm == "p3":
+            recs = list(dedup_p3_records(recs))
+        elif strm == "p19":
+            recs = list(dedup_by_key(recs, "event_id"))
         by_stream[strm] = tuple(recs)
     p3_ids = {str(r.get("decision_id") or "") for r in by_stream["p3"] if r.get("decision_id")}
     if len(by_stream["p1"]) > 2000:
         by_stream["p1"] = tuple(_dedup_p1_bounded(by_stream["p1"], p3_ids=p3_ids, max_non_p3=2000))
-    if selected_dates:
-        try:
-            prev_day = (date.fromisoformat(selected_dates[0]) - timedelta(days=1)).isoformat()
-            if prev_day in avail_dates and prev_day not in selected_dates:
-                extra_p17, _, _ = cache._collect_stream("p17", [prev_day], query, include_recent_p1=False)
-                by_stream["p17"] = tuple(extra_p17) + by_stream["p17"]
-            next_day = (date.fromisoformat(selected_dates[-1]) + timedelta(days=1)).isoformat()
-            if next_day in avail_dates and next_day not in selected_dates:
-                extra_p9, _, _ = cache._collect_stream("p9", [next_day], query, include_recent_p1=False)
-                sel_set = set(selected_dates)
-                by_stream["p9"] = by_stream["p9"] + tuple(r for r in extra_p9 if str(r.get("target_date") or "") in sel_set)
-        except Exception:
-            pass
-    return by_stream, corrupts, tails
+    _attach_adjacent_day_streams(cache, selected_dates, avail_dates, query, by_stream, include_recent_p1=include_recent_p1)
+    if target_date_filter:
+        _apply_target_date_scope(by_stream, target_date_filter)
+        return by_stream, corrupts, tails, ()
+    if utc_ts_window is not None:
+        _apply_utc_ts_window(by_stream, utc_ts_window[0], utc_ts_window[1])
+        backfill = _collect_settled_backfill_chains(cache, avail_dates, selected_dates, query, by_stream["p9"])
+        return by_stream, corrupts, tails, backfill
+    return by_stream, corrupts, tails, ()
+
+
+def _attach_adjacent_day_streams(
+    cache: IncrementalAuditCache,
+    selected_dates: Sequence[str],
+    avail_dates: Sequence[str],
+    query: P10Query,
+    by_stream: Dict[AuditStreamName, Tuple[Dict[str, Any], ...]],
+    *,
+    include_recent_p1: bool,
+) -> None:
+    if not selected_dates:
+        return
+    try:
+        prev_day = (date.fromisoformat(selected_dates[0]) - timedelta(days=1)).isoformat()
+        if prev_day in avail_dates and prev_day not in selected_dates:
+            extra_p17, _, _ = cache._collect_stream("p17", [prev_day], query, include_recent_p1=False)
+            by_stream["p17"] = tuple(extra_p17) + by_stream["p17"]
+        next_day = (date.fromisoformat(selected_dates[-1]) + timedelta(days=1)).isoformat()
+        if next_day in avail_dates and next_day not in selected_dates:
+            _append_next_day_cross_utc_records(cache, next_day, set(selected_dates), query, by_stream, include_recent_p1=include_recent_p1)
+    except Exception:
+        pass
+
+
+def _compute_window_p1_totals(
+    cache: IncrementalAuditCache,
+    selected_dates: Sequence[str],
+    p1_records: Sequence[Mapping[str, Any]],
+    station_id: Optional[str],
+    target_type: Optional[str],
+    *,
+    exact_only: bool,
+) -> Tuple[int, Dict[str, int]]:
+    if exact_only:
+        outcomes: Dict[str, int] = {}
+        for r in p1_records:
+            out = str(r.get("decision_outcome") or "UNKNOWN")
+            outcomes[out] = outcomes.get(out, 0) + 1
+        return len(p1_records), outcomes
+    return cache._p1_totals(selected_dates, station_id=station_id, target_type=target_type)
 
 
 def _dedup_p1_bounded(
@@ -402,31 +540,54 @@ def _dedup_p1_bounded(
     return p3_rows + other_rows
 
 
+_BJT_TZ = timezone(timedelta(hours=8))
+
+
+def resolve_view_window(
+    period: str,
+    bjt_date_str: Optional[str],
+    target_date_str: Optional[str],
+    avail_dates: Sequence[str],
+    *,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[Optional[Tuple[date, date]], Optional[Tuple[datetime, datetime]], Optional[str], str]:
+    """Resolve dual-ruler scope: local station `target_date` OR BJT (UTC+8) investment window."""
+    if target_date_str and target_date_str != "ALL":
+        td = date.fromisoformat(target_date_str)
+        return (td - timedelta(days=1), td + timedelta(days=1)), None, td.isoformat(), f"盘口当地日 {td.isoformat()} (含跨UTC零点全周期)"
+    now = now_utc or datetime.now(timezone.utc)
+    bjt_today = now.astimezone(_BJT_TZ).date()
+    if bjt_date_str and bjt_date_str != "ALL":
+        bjt_s = bjt_e = date.fromisoformat(bjt_date_str)
+        label = f"指定北京日 {bjt_s.isoformat()} (00:00~24:00 +08)"
+    elif period == "today":
+        prev_d = (bjt_today - timedelta(days=1)).isoformat()
+        anchor = bjt_today if (not avail_dates or bjt_today.isoformat() in avail_dates or prev_d in avail_dates) else date.fromisoformat(avail_dates[-1])
+        bjt_s = bjt_e = anchor
+        label = f"北京今日 {anchor.isoformat()} (00:00~24:00 +08)"
+    elif period == "week":
+        bjt_s, bjt_e = bjt_today - timedelta(days=6), bjt_today
+        label = f"北京近7日 ({bjt_s.isoformat()} ~ {bjt_e.isoformat()} +08)"
+    elif period == "month":
+        bjt_s, bjt_e = bjt_today.replace(day=1), bjt_today
+        label = f"北京本月 ({bjt_s.isoformat()} ~ {bjt_e.isoformat()} +08)"
+    elif period == "year":
+        bjt_s, bjt_e = bjt_today.replace(month=1, day=1), bjt_today
+        label = f"北京本年 ({bjt_s.isoformat()} ~ {bjt_e.isoformat()} +08)"
+    else:
+        return None, None, None, "全部历史日志"
+    start_utc = datetime(bjt_s.year, bjt_s.month, bjt_s.day, tzinfo=_BJT_TZ).astimezone(timezone.utc)
+    end_utc = (datetime(bjt_e.year, bjt_e.month, bjt_e.day, tzinfo=_BJT_TZ) + timedelta(days=1)).astimezone(timezone.utc)
+    dir_range = (start_utc.date(), (end_utc - timedelta(microseconds=1)).date())
+    return dir_range, (start_utc, end_utc), None, label
+
+
 def resolve_period_date_range(
     period: str, utc_date_str: Optional[str], avail_dates: Sequence[str], *, now_utc: Optional[datetime] = None
 ) -> Tuple[Optional[Tuple[date, date]], str]:
-    """Resolve `(date_range, human_window_label)` from period or explicit UTC date."""
-    if utc_date_str and utc_date_str != "ALL":
-        d = date.fromisoformat(utc_date_str)
-        return (d, d), f"指定 UTC 日 {d.isoformat()}"
-    utc_today = (now_utc or datetime.now(timezone.utc)).date()
-    if period == "today":
-        if avail_dates and utc_today.isoformat() not in avail_dates:
-            anchor = date.fromisoformat(avail_dates[-1])
-        else:
-            anchor = utc_today
-        bjt_start = datetime(anchor.year, anchor.month, anchor.day, tzinfo=timezone.utc) + timedelta(hours=8)
-        return (anchor, anchor), f"今日 (UTC {anchor.isoformat()} · 北京 {bjt_start.strftime('%m-%d %H:%M')}~次日08:00)"
-    if period == "week":
-        start = utc_today - timedelta(days=6)
-        return (start, utc_today), f"近7日 ({start.isoformat()} ~ {utc_today.isoformat()})"
-    if period == "month":
-        start = utc_today.replace(day=1)
-        return (start, utc_today), f"本月 ({start.isoformat()} ~ {utc_today.isoformat()})"
-    if period == "year":
-        start = utc_today.replace(month=1, day=1)
-        return (start, utc_today), f"本年 ({start.isoformat()} ~ {utc_today.isoformat()})"
-    return None, "全部历史日志"
+    """Compatibility wrapper returning `(dir_range, human_window_label)`."""
+    dir_range, _, _, label = resolve_view_window(period, utc_date_str, None, avail_dates, now_utc=now_utc)
+    return dir_range, label
 
 
 def _build_query_link(params: Mapping[str, str], label: str, active: bool) -> str:
@@ -436,33 +597,39 @@ def _build_query_link(params: Mapping[str, str], label: str, active: bool) -> st
 
 def _render_live_controls_html(
     *, refresh_sec: int, period: str, action_filter: str, station_id: Optional[str],
-    target_type: Optional[str], tz_mode: TimezoneMode, utc_date_str: Optional[str],
-    limit: int, page: int, meta: Mapping[str, Any],
+    target_type: Optional[str], tz_mode: TimezoneMode, fee_mode: FeeMode, utc_date_str: Optional[str],
+    target_date_str: Optional[str], limit: int, page: int, meta: Mapping[str, Any],
 ) -> str:
     base = {
         "refresh": str(refresh_sec), "period": period, "action": action_filter,
         "station": station_id or "ALL", "target_type": target_type or "ALL",
-        "tz": tz_mode, "date": utc_date_str or "ALL", "limit": str(limit), "page": str(page),
+        "tz": tz_mode, "fee": fee_mode, "date": utc_date_str or "ALL",
+        "target_date": target_date_str or "ALL", "limit": str(limit), "page": str(page),
     }
-    p_links = "".join(_build_query_link({**base, "period": p, "date": "ALL", "page": "1"}, lbl, period == p and not utc_date_str) for p, lbl in _PERIOD_LABELS)
+    in_td = bool(target_date_str and target_date_str != "ALL")
+    p_links = "".join(_build_query_link({**base, "period": p, "date": "ALL", "target_date": "ALL", "page": "1"}, lbl, not in_td and period == p and not utc_date_str) for p, lbl in _PERIOD_LABELS)
     st_links = "".join(_build_query_link({**base, "station": st, "page": "1"}, "全部城市" if st == "ALL" else get_station_display_name(st), (station_id or "ALL") == st) for st in _STATIONS)
     tt_links = "".join(_build_query_link({**base, "target_type": tt, "page": "1"}, lbl, (target_type or "ALL") == tt) for tt, lbl in _TARGET_TYPES)
     act_links = "".join(_build_query_link({**base, "action": act, "page": "1"}, lbl, action_filter == act) for act, lbl in _ACTIONS)
     tz_links = "".join(_build_query_link({**base, "tz": tz}, lbl, tz_mode == tz) for tz, lbl in _TZ_MODES)
+    fee_links = "".join(_build_query_link({**base, "fee": fm}, lbl, fee_mode == fm) for fm, lbl in _FEE_MODES)
     ref_links = "".join(_build_query_link({**base, "refresh": str(s)}, f"{s}s" if s > 0 else "暂停", refresh_sec == s) for s in (10, 15, 30, 60, 0))
     lim_links = "".join(_build_query_link({**base, "limit": str(n), "page": "1"}, f"{n}条/页", limit == n) for n in (20, 50, 100, 200))
-    dates = ("ALL",) + tuple(reversed((meta.get("available_dates") or ())[-10:]))
-    dt_links = "".join(_build_query_link({**base, "date": d, "page": "1"}, "按周期" if d == "ALL" else d, (utc_date_str or "ALL") == d) for d in dates)
+    bjt_dates = ("ALL",) + tuple(reversed((meta.get("available_bjt_dates") or meta.get("available_dates") or ())[-10:]))
+    td_dates = ("ALL",) + tuple(reversed((meta.get("available_dates") or ())[-10:]))
+    dt_links = "".join(_build_query_link({**base, "date": d, "target_date": "ALL", "page": "1"}, "按周期" if d == "ALL" else d, not in_td and (utc_date_str or "ALL") == d) for d in bjt_dates)
+    td_links = "".join(_build_query_link({**base, "target_date": d, "date": "ALL", "page": "1"}, "不限(按北京日)" if d == "ALL" else d, (target_date_str or "ALL") == d) for d in td_dates)
     ts_utc: Optional[datetime] = meta.get("last_refresh_utc")
-    bjt_txt = ts_utc.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S +08") if ts_utc else "-"
+    bjt_txt = ts_utc.astimezone(_BJT_TZ).strftime("%Y-%m-%d %H:%M:%S +08") if ts_utc else "-"
     poll_mode_txt = f"无刷新仅更新数据 (每 {refresh_sec}s · 保留展开与滚动)" if refresh_sec > 0 else "已暂停自动更新"
     return (
         '<section class="card" aria-label="实时筛选控制条">'
-        f'<div class="filter-row"><span class="filter-lbl">时间周期</span>{p_links} <span style="margin-left:8px" class="muted">刷新:</span>{ref_links}</div>'
+        f'<div class="filter-row"><span class="filter-lbl">投资周期(+08)</span>{p_links} <span style="margin-left:8px" class="muted">刷新:</span>{ref_links}</div>'
         f'<div class="filter-row"><span class="filter-lbl">城市站点</span>{st_links}</div>'
         f'<div class="filter-row"><span class="filter-lbl">温度标的</span>{tt_links} <span style="margin-left:8px" class="filter-lbl">订单视图</span>{act_links}</div>'
-        f'<div class="filter-row"><span class="filter-lbl">时区显示</span>{tz_links} <span style="margin-left:8px" class="filter-lbl">每页</span>{lim_links}</div>'
-        f'<div class="filter-row"><span class="filter-lbl">指定UTC日</span>{dt_links}</div>'
+        f'<div class="filter-row"><span class="filter-lbl">时区显示</span>{tz_links} <span style="margin-left:8px" class="filter-lbl">每页</span>{lim_links} <span style="margin-left:8px" class="filter-lbl">盈亏口径</span>{fee_links}</div>'
+        f'<div class="filter-row"><span class="filter-lbl">指定北京日(+08)</span>{dt_links}</div>'
+        f'<div class="filter-row"><span class="filter-lbl">盘口当地日</span>{td_links}</div>'
         f'<div class="note-muted" style="margin:4px 0 0">上次刷新: <code>{esc(bjt_txt)}</code> | {esc(poll_mode_txt)} | '
         f'本次增量读取: <code>{esc(meta.get("bytes_read", 0))}</code> B (缓存跳过 <code>{esc(meta.get("bytes_skipped", 0))}</code> B)</div>'
         '</section>'
@@ -470,46 +637,41 @@ def _render_live_controls_html(
 
 
 def render_live_m10_html(
-    cache: IncrementalAuditCache,
-    *,
-    safety_config_path: Path = DEFAULT_GATEWAY_CONFIG_PATH,
-    alerts_status_path: Optional[Path] = None,
-    refresh_sec: int = 15,
-    only_actionable: bool = True,
-    station_id: Optional[str] = None,
-    utc_date_str: Optional[str] = None,
-    limit: int = 50,
-    page: int = 1,
-    period: str = "today",
-    target_type: str = "ALL",
-    action_filter: Optional[str] = None,
-    tz_mode: TimezoneMode = "both",
+    cache: IncrementalAuditCache, *,
+    safety_config_path: Path = DEFAULT_GATEWAY_CONFIG_PATH, alerts_status_path: Optional[Path] = None,
+    refresh_sec: int = 15, only_actionable: bool = True, station_id: Optional[str] = None,
+    utc_date_str: Optional[str] = None, target_date_str: Optional[str] = None, limit: int = 50,
+    page: int = 1, period: str = "today", target_type: str = "ALL",
+    action_filter: Optional[str] = None, tz_mode: TimezoneMode = "both", fee_mode: FeeMode = "net",
 ) -> str:
     """Render live read-only M10 HTML from incremental cache with DOM-preserving data polling."""
     avail_dates = cache.list_available_dates()
     parsed_date = date.fromisoformat(utc_date_str) if (utc_date_str and utc_date_str != "ALL") else None
-    date_range, win_label = resolve_period_date_range(period, utc_date_str, avail_dates)
+    dir_range, ts_win, filter_td, win_label = resolve_view_window(period, utc_date_str, target_date_str, avail_dates)
     norm_station = None if (not station_id or station_id == "ALL") else station_id
     norm_tt = None if (not target_type or target_type == "ALL") else target_type.upper()
     eff_action = action_filter or ("p3" if only_actionable else "all")
-    query = P10Query(execution_mode=cache.execution_mode, date_range=date_range, station_id=norm_station, target_date=None)
-    view, meta = cache.build_live_view(query, only_actionable=only_actionable, limit=limit, target_type=norm_tt, action_filter=eff_action)
+    query = P10Query(execution_mode=cache.execution_mode, date_range=dir_range, station_id=norm_station, target_date=filter_td)
+    view, meta = cache.build_live_view(query, only_actionable=only_actionable, limit=limit, target_type=norm_tt, action_filter=eff_action, utc_ts_window=ts_win)
     meta["window_label"] = win_label
+    meta["available_bjt_dates"] = tuple(sorted(set(avail_dates) | {datetime.now(_BJT_TZ).date().isoformat()}))
     meta["base_params"] = {
-        "refresh": str(refresh_sec), "period": period, "action": eff_action,
-        "station": norm_station or "ALL", "target_type": norm_tt or "ALL",
-        "tz": tz_mode, "date": parsed_date.isoformat() if parsed_date else "ALL", "limit": str(limit),
+        "refresh": str(refresh_sec), "period": period, "action": eff_action, "station": norm_station or "ALL",
+        "target_type": norm_tt or "ALL", "tz": tz_mode, "fee": fee_mode,
+        "date": parsed_date.isoformat() if parsed_date else "ALL", "target_date": filter_td or "ALL", "limit": str(limit),
     }
     model = build_m10_dashboard_model_from_view(
         view=view, execution_mode=cache.execution_mode, safety_config_path=safety_config_path,
-        utc_date=parsed_date or (date_range[1] if date_range else None), date_range=date_range,
+        utc_date=parsed_date or (dir_range[1] if dir_range else None), date_range=dir_range,
         alerts_status_path=alerts_status_path, target_type=norm_tt,
         period_p1_outcomes=meta.get("p1_outcomes"), total_p1_scanned=meta.get("total_p1_seen"),
-        latest_account_p19=meta.get("latest_account_p19"),
+        latest_account_p19=meta.get("latest_account_p19"), fee_mode=fee_mode,
+        settlement_backfill_chains=meta.get("settlement_backfill_chains") or (),
     )
     controls = _render_live_controls_html(
         refresh_sec=refresh_sec, period=period, action_filter=eff_action, station_id=norm_station,
-        target_type=norm_tt, tz_mode=tz_mode, utc_date_str=parsed_date.isoformat() if parsed_date else None,
+        target_type=norm_tt, tz_mode=tz_mode, fee_mode=fee_mode,
+        utc_date_str=parsed_date.isoformat() if parsed_date else None, target_date_str=filter_td,
         limit=limit, page=page, meta=meta,
     )
     return render_m10_dashboard_html(
@@ -526,28 +688,31 @@ def render_live_decision_detail_html(
     safety_config_path: Path = DEFAULT_GATEWAY_CONFIG_PATH,
     alerts_status_path: Optional[Path] = None,
     utc_date_str: Optional[str] = None,
+    target_date_str: Optional[str] = None,
     period: str = "today",
     station_id: Optional[str] = None,
     target_type: str = "ALL",
     tz_mode: TimezoneMode = "both",
+    fee_mode: FeeMode = "net",
     back_query: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Render read-only popup detail page for a single `decision_id`."""
     avail_dates = cache.list_available_dates()
     parsed_date = date.fromisoformat(utc_date_str) if (utc_date_str and utc_date_str != "ALL") else None
-    date_range, _ = resolve_period_date_range(period, utc_date_str, avail_dates)
+    dir_range, ts_win, filter_td, _ = resolve_view_window(period, utc_date_str, target_date_str, avail_dates)
     norm_station = None if (not station_id or station_id == "ALL") else station_id
     norm_tt = None if (not target_type or target_type == "ALL") else target_type.upper()
-    query = P10Query(execution_mode=cache.execution_mode, date_range=date_range, station_id=norm_station, target_date=None)
-    view, meta = cache.build_live_view(query, action_filter="all")
+    query = P10Query(execution_mode=cache.execution_mode, date_range=dir_range, station_id=norm_station, target_date=filter_td)
+    view, meta = cache.build_live_view(query, action_filter="all", utc_ts_window=ts_win)
     if not any(str(r.get("decision_id") or "") == decision_id for r in view.p1_events):
         view, meta = cache.build_live_view(P10Query(execution_mode=cache.execution_mode), action_filter="all")
         norm_tt = None
     model = build_m10_dashboard_model_from_view(
         view=view, execution_mode=cache.execution_mode, safety_config_path=safety_config_path,
-        utc_date=parsed_date or (date_range[1] if date_range else None), date_range=date_range,
+        utc_date=parsed_date or (dir_range[1] if dir_range else None), date_range=dir_range,
         alerts_status_path=alerts_status_path, target_type=norm_tt,
-        latest_account_p19=meta.get("latest_account_p19"),
+        latest_account_p19=meta.get("latest_account_p19"), fee_mode=fee_mode,
+        settlement_backfill_chains=meta.get("settlement_backfill_chains") or (),
     )
     back_url = f"/?{urlencode(back_query)}" if back_query else "/"
     return render_decision_detail_html(model, decision_id, tz_mode=tz_mode, back_url=back_url)

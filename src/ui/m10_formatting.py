@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from src.data_processing.constants import STATION_METADATA
 
 TimezoneMode = Literal["both", "bjt", "station"]
+FeeMode = Literal["net", "gross"]
 _BJT = ZoneInfo("Asia/Shanghai")
 _BJT_LABEL = "北京"
 
@@ -251,3 +252,45 @@ def find_settlement_for_decision(
     if cand is not None and not (cand.get("settled_decision_ids") or ()):
         return cand
     return None
+
+
+def dedup_by_key(records: Sequence[Mapping[str, Any]], key_field: str) -> Tuple[Dict[str, Any], ...]:
+    """Idempotently deduplicate audit dicts by `key_field` while preserving order."""
+    seen: set[str] = set()
+    out: list[Dict[str, Any]] = []
+    for rec in records:
+        key_val = str(rec.get(key_field) or "").strip()
+        if key_val:
+            if key_val in seen:
+                continue
+            seen.add(key_val)
+        out.append(dict(rec) if not isinstance(rec, dict) else rec)
+    return tuple(out)
+
+
+def dedup_p3_records(records: Sequence[Mapping[str, Any]]) -> Tuple[Dict[str, Any], ...]:
+    """Idempotently deduplicate P3 attempts by `attempt_id` and gateway logs by event fingerprint."""
+    seen_att: set[str] = set()
+    seen_gw: set[Tuple[str, str, str, str, str]] = set()
+    out: list[Dict[str, Any]] = []
+    for rec in records:
+        item = dict(rec) if not isinstance(rec, dict) else rec
+        if item.get("schema_version") == "p3.gateway.v1":
+            fp = (
+                str(item.get("decision_id") or ""),
+                str(item.get("attempt_id") or ""),
+                str(item.get("stage") or ""),
+                str(item.get("event_ts_utc") or ""),
+                str(item.get("record_sha256") or ""),
+            )
+            if fp in seen_gw:
+                continue
+            seen_gw.add(fp)
+        else:
+            att_id = str(item.get("attempt_id") or "").strip()
+            if att_id:
+                if att_id in seen_att:
+                    continue
+                seen_att.add(att_id)
+        out.append(item)
+    return tuple(out)

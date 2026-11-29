@@ -55,6 +55,8 @@ def _serve_query_kwargs(qs: Dict[str, list[str]], default_refresh: int, default_
     else:
         action_filter, only_act = "p3", True
     tz_val = _parse_enum_param(qs, "tz", "both", frozenset({"both", "bjt", "station"}))
+    fee_val = _parse_enum_param(qs, "fee", "net", frozenset({"net", "gross"}))
+    td_raw = str(qs.get("target_date", ["ALL"])[0] or "ALL").strip()
     return {
         "refresh_sec": _parse_int_param(qs, "refresh", default_refresh, min_v=0, max_v=3600),
         "limit": _parse_int_param(qs, "limit", default_limit, min_v=10, max_v=500),
@@ -65,7 +67,9 @@ def _serve_query_kwargs(qs: Dict[str, list[str]], default_refresh: int, default_
         "station_id": qs.get("station", ["ALL"])[0],
         "target_type": _parse_enum_param(qs, "target_type", "ALL", frozenset({"ALL", "TMAX", "TMIN"})),
         "utc_date_str": qs.get("date", ["ALL"])[0],
+        "target_date_str": td_raw if td_raw else "ALL",
         "tz_mode": tz_val,
+        "fee_mode": fee_val,
     }
 
 
@@ -108,8 +112,10 @@ class _BaseReadonlyM10Handler(BaseHTTPRequestHandler):
                 html_text = render_live_decision_detail_html(
                     self.cache, decision_id=dec_id, safety_config_path=self.safety_config,
                     alerts_status_path=self.alerts_status, utc_date_str=kwargs["utc_date_str"],
+                    target_date_str=kwargs["target_date_str"],
                     period=kwargs["period"], station_id=kwargs["station_id"],
-                    target_type=kwargs["target_type"], tz_mode=kwargs["tz_mode"], back_query=back_q,
+                    target_type=kwargs["target_type"], tz_mode=kwargs["tz_mode"],
+                    fee_mode=kwargs["fee_mode"], back_query=back_q,
                 )
         else:
             self.send_error(404, "Not Found")

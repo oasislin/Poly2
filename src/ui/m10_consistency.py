@@ -9,7 +9,14 @@ import html
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from src.audit.p10_reader import DecisionJoinChain, P10SessionView
-from src.ui.m10_formatting import TimezoneMode, build_settlement_index, esc, find_settlement_for_decision, format_dual_ts
+from src.ui.m10_formatting import (
+    TimezoneMode,
+    build_settlement_index,
+    dedup_p3_records,
+    esc,
+    find_settlement_for_decision,
+    format_dual_ts,
+)
 
 CheckStatus = Literal["PASS", "WARN", "FAIL"]
 _ZERO = Decimal("0")
@@ -81,7 +88,7 @@ def _build_chain_steps(
     p1 = chain.p1_record
     p17 = chain.p17_record or {}
     p13_pl = (chain.p13_record or {}).get("payload") if isinstance((chain.p13_record or {}).get("payload"), Mapping) else {}
-    attempts = [r for r in chain.p3_records if r.get("schema_version") != "p3.gateway.v1"]
+    attempts = [r for r in dedup_p3_records(chain.p3_records) if r.get("schema_version") != "p3.gateway.v1"]
     p3_sub, p3_fin = _pick_p3_attempt_ts(attempts)
     p19_ts = [str(r.get("event_ts_utc")) for r in chain.p19_records if r.get("event_ts_utc")]
     p17_ts = p17.get("issue_ts_utc") or p17.get("obs_ts_utc")
@@ -135,7 +142,7 @@ def _check_chain_order_and_fields(
     settle_row: Optional[Mapping[str, Any]],
 ) -> ChainTimelineVerification:
     p1, p17 = chain.p1_record, chain.p17_record
-    attempts = [r for r in chain.p3_records if r.get("schema_version") != "p3.gateway.v1"]
+    attempts = [r for r in dedup_p3_records(chain.p3_records) if r.get("schema_version") != "p3.gateway.v1"]
     issues = _collect_order_issues(chain, attempts, settle_row)
     fc_id = p1.get("forecast_id")
     if isinstance(fc_id, str) and not fc_id.startswith("MISSING") and p17 is None:
@@ -188,7 +195,7 @@ def _eval_fk_hash_check(view: P10SessionView, vers: Sequence[ChainTimelineVerifi
 
 def _eval_p1_p3_alignment(view: P10SessionView, vers: Sequence[ChainTimelineVerification]) -> ConsistencyCheckItem:
     p1_ids = {str(r.get("decision_id")) for r in view.p1_events if r.get("decision_id")}
-    attempts = [r for r in view.p3_events if r.get("schema_version") != "p3.gateway.v1"]
+    attempts = [r for r in dedup_p3_records(view.p3_events) if r.get("schema_version") != "p3.gateway.v1"]
     orphan_p3 = sum(1 for r in attempts if str(r.get("decision_id")) not in p1_ids)
     mismatch_cnt = sum(
         1 for v in vers if any(i in ("STATION_MISMATCH_P1_P3", "MARKET_MISMATCH_P1_P3", "OVERFILL_GT_TARGET_SLICE") for i in v.issues)
@@ -203,7 +210,7 @@ def _eval_p1_p3_alignment(view: P10SessionView, vers: Sequence[ChainTimelineVeri
 
 
 def _eval_capital_conservation(view: P10SessionView) -> ConsistencyCheckItem:
-    attempts = [r for r in view.p3_events if r.get("schema_version") != "p3.gateway.v1"]
+    attempts = [r for r in dedup_p3_records(view.p3_events) if r.get("schema_version") != "p3.gateway.v1"]
     filled_attempts = [r for r in attempts if r.get("terminal_status") in ("FILLED", "PARTIAL")]
     p19_refs = {str(ev.get("related_ref_id")) for ev in view.p19_events if ev.get("related_ref_id")}
     unlinked_fills = (
@@ -252,8 +259,8 @@ def _eval_settlement_reconciliation(settlement_rows: Sequence[Mapping[str, Any]]
         if not row.get("reconciled"):
             unreconciled += 1
         payout = _to_dec(row.get("payout_usd")) or _ZERO
-        cost = _to_dec(row.get("cost_basis_usd")) or _ZERO
-        pnl = _to_dec(row.get("realized_pnl_usd")) or _ZERO
+        cost = _to_dec(row.get("net_cost_basis_usd") if "net_cost_basis_usd" in row else row.get("cost_basis_usd")) or _ZERO
+        pnl = _to_dec(row.get("net_realized_pnl_usd") if "net_realized_pnl_usd" in row else row.get("realized_pnl_usd")) or _ZERO
         if row.get("matched_decision_count", 0) > 0 and abs((payout - cost) - pnl) > Decimal("0.0001"):
             mismatch += 1
     status: CheckStatus = "FAIL" if mismatch > 0 else ("WARN" if unreconciled > 0 else "PASS")

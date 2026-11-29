@@ -112,15 +112,20 @@ def _resolve_tier_pool_usd(model: Any) -> Decimal:
 
 def _render_kpi_cash_and_pnl(model: Any) -> str:
     p19 = getattr(model, "latest_account_p19", None) or (model.p19_rows[-1] if model.p19_rows else None)
-    unsettled = sum((Decimal(str(c.get("unsettled_exposure_usd", 0))) for c in model.city_cards), _ZERO)
+    fee_mode = getattr(model, "fee_mode", "net")
+    display_unsettled = sum((Decimal(str(c.get("unsettled_exposure_usd", 0))) for c in model.city_cards), _ZERO)
+    net_unsettled = getattr(model, "net_unsettled_exposure_usd", None)
+    if net_unsettled is None:
+        net_unsettled = sum((Decimal(str(c.get("net_unsettled_exposure_usd", c.get("unsettled_exposure_usd", 0)))) for c in model.city_cards), _ZERO)
     settled_n = sum(int(c.get("settled_count", 0)) for c in model.city_cards)
     win_n = sum(int(c.get("win_count", 0)) for c in model.city_cards)
     pnl_val = model.total_realized_pnl_usd
+    net_pnl = getattr(model, "net_realized_pnl_usd", pnl_val)
     if p19:
         p19_free = Decimal(str(p19.get("free_usd_after", p19.get("free_cash_usd", 0))))
         locked_txt = f"${p19.get('active_locked_usd_after', p19.get('active_locked_usd', '0'))}"
         pool_usd = _resolve_tier_pool_usd(model)
-        ref_free = pool_usd + pnl_val - unsettled - Decimal(str(p19.get("active_locked_usd_after", 0) or 0))
+        ref_free = pool_usd + net_pnl - net_unsettled - Decimal(str(p19.get("active_locked_usd_after", 0) or 0))
         diff = p19_free - ref_free
         main_txt = f"${ref_free}"
         mismatch = (
@@ -128,22 +133,25 @@ def _render_kpi_cash_and_pnl(model: Any) -> str:
             if abs(diff) > Decimal("0.01")
             else ""
         )
-        cash_sub = (
-            f"已扣未结算含费投入 ${unsettled} (冻结 {locked_txt}) · "
-            f"P19 最新落盘=${p19_free}{mismatch}"
-        )
+        cash_sub = f"已扣未结算含费投入 ${net_unsettled} (冻结 {locked_txt}) · P19 最新落盘=${p19_free}{mismatch}"
     else:
         main_txt = "暂无 P19 记录"
         cash_sub = f"区间成交含费投入 ${model.total_filled_usd + model.total_fee_paid_usd} · 手续费 ${model.total_fee_paid_usd}"
+    pnl_title = "区间已实现毛盈亏 &amp; 战绩 (未扣费 Gross)" if fee_mode == "gross" else "区间已实现净盈亏 &amp; 战绩 (扣费后 Net)"
+    pnl_sub = (
+        f"已结算 {settled_n} 盘口 (胜 {win_n} 场) · 待结算纯本金敞口 ${esc(display_unsettled)} · 本区间累计已扣手续费 ${esc(model.total_fee_paid_usd)}"
+        if fee_mode == "gross"
+        else f"已结算 {settled_n} 盘口 (胜 {win_n} 场) · 待结算含费敞口 ${esc(display_unsettled)} · 累计手续费 ${esc(model.total_fee_paid_usd)}"
+    )
     return (
         '<div class="kpi-card">'
         '<div class="kpi-title">参考实际可用余额 vs P19 落盘余额</div>'
         f'<div class="kpi-main">{esc(main_txt)}</div>'
         f'<div class="kpi-sub">{cash_sub}</div></div>'
         '<div class="kpi-card">'
-        '<div class="kpi-title">区间已实现净盈亏 &amp; 战绩</div>'
+        f'<div class="kpi-title">{pnl_title}</div>'
         f'<div class="kpi-main {_pnl_cls(pnl_val)}">{esc(_fmt_signed_usd(pnl_val))}</div>'
-        f'<div class="kpi-sub">已结算 {settled_n} 盘口 (胜 {win_n} 场) · 待结算敞口 ${esc(unsettled)}</div></div>'
+        f'<div class="kpi-sub">{pnl_sub}</div></div>'
     )
 
 

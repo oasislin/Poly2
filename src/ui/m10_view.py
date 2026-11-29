@@ -41,7 +41,15 @@ from src.ui.m10_consistency import (
     evaluate_m10_consistency,
     render_consistency_panel_html,
 )
-from src.ui.m10_formatting import TimezoneMode, build_settlement_index, esc, find_settlement_for_decision
+from src.ui.m10_formatting import (
+    FeeMode,
+    TimezoneMode,
+    build_settlement_index,
+    dedup_by_key,
+    dedup_p3_records,
+    esc,
+    find_settlement_for_decision,
+)
 from src.ui.m10_theme import build_light_stylesheet, render_light_daily_pnl_svg
 
 _ZERO = Decimal("0")
@@ -82,6 +90,9 @@ class M10DashboardModel:
     target_type_filter: Optional[str] = None
     paper_market_day_usage: Mapping[str, Decimal] = field(default_factory=dict)
     paper_ledger_present: bool = False
+    fee_mode: FeeMode = "net"
+    net_realized_pnl_usd: Decimal = _ZERO
+    net_unsettled_exposure_usd: Decimal = _ZERO
 
 
 def _read_alerts_status_readonly(alerts_status_path: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -434,6 +445,7 @@ def _matches_p9_settlement_scope(row: Dict[str, Any], p9: Dict[str, Any]) -> boo
 def _build_settlement_rows(
     view: P10SessionView,
     decision_rows: Sequence[Dict[str, Any]],
+    fee_mode: FeeMode = "net",
 ) -> Tuple[Tuple[Dict[str, Any], ...], Decimal]:
     p15_by_ref: Dict[str, Dict[str, Any]] = {}
     for ev in view.p19_events:
@@ -461,16 +473,20 @@ def _build_settlement_rows(
             (r["filled_shares"] for r in matched_decisions if r["bin_id"] == win_bin),
             _ZERO,
         )
-        cost_basis_usd = sum(
-            (r["filled_usd"] + r["fee_paid_usd"] for r in matched_decisions),
-            _ZERO,
-        )
+        gross_cost = sum((r["filled_usd"] for r in matched_decisions), _ZERO)
+        fee_cost = sum((r["fee_paid_usd"] for r in matched_decisions), _ZERO)
+        net_cost = gross_cost + fee_cost
         if matched_decisions:
-            realized_pnl = payout_usd - cost_basis_usd
+            net_pnl = payout_usd - net_cost
+            gross_pnl = payout_usd - gross_cost
         elif p15 and p15.get("station_realized_pnl_usd") is not None:
-            realized_pnl = _to_decimal(p15.get("station_realized_pnl_usd"))
+            net_pnl = _to_decimal(p15.get("station_realized_pnl_usd"))
+            gross_pnl = net_pnl
         else:
-            realized_pnl = _ZERO
+            net_pnl = _ZERO
+            gross_pnl = _ZERO
+        cost_basis_usd = gross_cost if fee_mode == "gross" else net_cost
+        realized_pnl = gross_pnl if fee_mode == "gross" else net_pnl
 
         total_pnl += realized_pnl
         rows.append(
@@ -490,8 +506,14 @@ def _build_settlement_rows(
                 "fallback_to_lowest_bin": bool(p9.get("fallback_to_lowest_bin", False)),
                 "payout_usd": payout_usd,
                 "cost_basis_usd": cost_basis_usd,
+                "net_cost_basis_usd": net_cost,
+                "gross_cost_basis_usd": gross_cost,
+                "fee_paid_usd": fee_cost,
+                "matched_decision_count": len(matched_decisions),
                 "reconciled": bool(matched_decisions) or (p15 is not None),
                 "realized_pnl_usd": realized_pnl,
+                "net_realized_pnl_usd": net_pnl,
+                "gross_realized_pnl_usd": gross_pnl,
                 "free_usd_after": p15.get("free_usd_after") if p15 else None,
             }
         )
@@ -509,6 +531,7 @@ def _unique_non_empty(values: Iterable[Optional[str]]) -> Tuple[str, ...]:
 def _build_city_date_aggregations(
     decision_rows: Sequence[Dict[str, Any]],
     settlement_rows: Sequence[Dict[str, Any]],
+    fee_mode: FeeMode = "net",
 ) -> Tuple[Dict[str, Any], ...]:
     """Aggregate independent markets strictly by M7 §2.7 scope under each city.
 
@@ -549,21 +572,26 @@ def _build_city_date_aggregations(
         session_id = str(scope_decs[0].get("session_id") or "") if scope_decs else (str(p9.get("session_id") or "") if p9 is not None else "")
 
         total_shares = sum((_to_decimal(d.get("filled_shares")) for d in scope_decs), _ZERO)
-        if scope_decs:
-            invested_usd = sum(
-                (_to_decimal(d.get("filled_usd")) + _to_decimal(d.get("fee_paid_usd")) for d in scope_decs),
-                _ZERO,
-            )
+        if p9 is not None and int(p9.get("matched_decision_count") or 0) > 0:
+            invested_usd = _to_decimal(p9.get("cost_basis_usd"))
+            net_invested = _to_decimal(p9.get("net_cost_basis_usd") if "net_cost_basis_usd" in p9 else p9.get("cost_basis_usd"))
+        elif scope_decs:
+            gross_invested = sum((_to_decimal(d.get("filled_usd")) for d in scope_decs), _ZERO)
+            net_invested = gross_invested + sum((_to_decimal(d.get("fee_paid_usd")) for d in scope_decs), _ZERO)
+            invested_usd = gross_invested if fee_mode == "gross" else net_invested
         elif p9 is not None:
             invested_usd = _to_decimal(p9.get("cost_basis_usd"))
+            net_invested = _to_decimal(p9.get("net_cost_basis_usd") if "net_cost_basis_usd" in p9 else p9.get("cost_basis_usd"))
         else:
             invested_usd = _ZERO
+            net_invested = _ZERO
 
         has_fill = total_shares > _ZERO or invested_usd > _ZERO
         is_settled = p9 is not None
         settlement_status: Literal["READY", "PENDING_P9"] = "READY" if is_settled else "PENDING_P9"
         realized_pnl_usd: Optional[Decimal] = _to_decimal(p9.get("realized_pnl_usd")) if is_settled else None
         unsettled_exposure_usd = _ZERO if is_settled else invested_usd
+        net_unsettled_exposure_usd = _ZERO if is_settled else net_invested
 
         is_empty_market = bool(scope_decs) and not has_fill
         reconciled = bool(p9.get("reconciled")) if p9 is not None else False
@@ -594,8 +622,10 @@ def _build_city_date_aggregations(
             "has_fill": has_fill,
             "is_empty_market": is_empty_market,
             "invested_usd": invested_usd,
+            "net_invested_usd": net_invested,
             "realized_pnl_usd": realized_pnl_usd,
             "unsettled_exposure_usd": unsettled_exposure_usd,
+            "net_unsettled_exposure_usd": net_unsettled_exposure_usd,
             "settlement_status": settlement_status,
             "outcome": outcome,
             "winning_bin_id": winning_bin_id,
@@ -614,6 +644,7 @@ def _build_city_date_aggregations(
             _ZERO,
         )
         unsettled_exposure = sum((m["unsettled_exposure_usd"] for m in mrows), _ZERO)
+        net_unsettled_exposure = sum((m["net_unsettled_exposure_usd"] for m in mrows), _ZERO)
         settled_count = sum(
             1 for m in mrows if m["settlement_status"] == "READY" and (m["has_fill"] or m["outcome"] in ("WIN", "LOSS"))
         )
@@ -624,6 +655,7 @@ def _build_city_date_aggregations(
                 "total_invested_usd": total_invested,
                 "total_realized_pnl_usd": total_realized,
                 "unsettled_exposure_usd": unsettled_exposure,
+                "net_unsettled_exposure_usd": net_unsettled_exposure,
                 "settled_count": settled_count,
                 "win_count": win_count,
                 "market_rows": tuple(mrows),
@@ -696,6 +728,40 @@ def _derive_latest_activity_ts(view: P10SessionView, latest_p19: Optional[Mappin
     return max(candidates) if candidates else None
 
 
+def _dedup_joined_chains(chains: Sequence[DecisionJoinChain]) -> Tuple[DecisionJoinChain, ...]:
+    merged: Dict[str, DecisionJoinChain] = {}
+    for ch in chains:
+        did = str(ch.decision_id or "")
+        prev = merged.get(did)
+        if prev is None:
+            merged[did] = DecisionJoinChain(
+                did, ch.p1_record, ch.p17_record, ch.p13_record,
+                dedup_p3_records(ch.p3_records), dedup_by_key(ch.p19_records, "event_id"),
+            )
+            continue
+        merged[did] = DecisionJoinChain(
+            did, prev.p1_record, prev.p17_record or ch.p17_record, prev.p13_record or ch.p13_record,
+            dedup_p3_records((*prev.p3_records, *ch.p3_records)),
+            dedup_by_key((*prev.p19_records, *ch.p19_records), "event_id"),
+        )
+    return tuple(merged.values())
+
+
+def _dedup_session_view(view: P10SessionView) -> P10SessionView:
+    return P10SessionView(
+        execution_mode=view.execution_mode, render_status=view.render_status, tail_status=view.tail_status,
+        settlement_status=view.settlement_status,
+        p1_events=dedup_by_key(view.p1_events, "decision_id"),
+        p3_events=dedup_p3_records(view.p3_events),
+        p12_ledgers=view.p12_ledgers, p17_snapshots=view.p17_snapshots,
+        p19_events=dedup_by_key(view.p19_events, "event_id"),
+        joined_chains=_dedup_joined_chains(view.joined_chains),
+        valid_lines=view.valid_lines, corrupt_lines=view.corrupt_lines,
+        partial_tail_skipped_lines=view.partial_tail_skipped_lines,
+        missing_forecast_fk_count=view.missing_forecast_fk_count, p9_events=view.p9_events,
+    )
+
+
 def build_m10_dashboard_model_from_view(
     *,
     view: P10SessionView,
@@ -712,9 +778,11 @@ def build_m10_dashboard_model_from_view(
     total_p1_scanned: Optional[int] = None,
     latest_account_p19: Optional[Dict[str, Any]] = None,
     paper_ledger_path: Optional[Path] = None,
+    fee_mode: FeeMode = "net",
+    settlement_backfill_chains: Tuple[DecisionJoinChain, ...] = (),
 ) -> M10DashboardModel:
     """Build an `M10DashboardModel` from a pre-loaded `P10SessionView` (shared by CLI & live cache)."""
-    scoped_view = _filter_view_by_target_type(view, target_type)
+    scoped_view = _dedup_session_view(_filter_view_by_target_type(view, target_type))
     safety_daily_path: Optional[Path] = None
     if risk_panel_override is not None:
         risk_panel = risk_panel_override
@@ -735,7 +803,8 @@ def build_m10_dashboard_model_from_view(
     paper_present, paper_usage = _resolve_paper_ledger(execution_mode, paper_ledger_path, safety_daily_path)
     return _assemble_dashboard_model(
         scoped_view, execution_mode, risk_panel, alerts_status_path, target_type,
-        period_p1_outcomes, total_p1_scanned, latest_account_p19, paper_usage, paper_present,
+        period_p1_outcomes, total_p1_scanned, latest_account_p19, paper_usage, paper_present, fee_mode,
+        settlement_backfill_chains,
     )
 
 
@@ -750,14 +819,21 @@ def _assemble_dashboard_model(
     latest_account_p19: Optional[Dict[str, Any]],
     paper_market_day_usage: Optional[Mapping[str, Decimal]] = None,
     paper_ledger_present: bool = False,
+    fee_mode: FeeMode = "net",
+    settlement_backfill_chains: Tuple[DecisionJoinChain, ...] = (),
 ) -> M10DashboardModel:
     decision_rows = _build_decision_rows(view.joined_chains)
-    settlement_rows, total_realized_pnl_usd = _build_settlement_rows(view, decision_rows)
-    city_cards = _build_city_date_aggregations(decision_rows, settlement_rows)
+    settle_decs = decision_rows if not settlement_backfill_chains else tuple(
+        {r["decision_id"]: r for r in (*_build_decision_rows(_dedup_joined_chains(settlement_backfill_chains)), *decision_rows)}.values()
+    )
+    settlement_rows, total_realized_pnl_usd = _build_settlement_rows(view, settle_decs, fee_mode=fee_mode)
+    city_cards = _build_city_date_aggregations(decision_rows, settlement_rows, fee_mode=fee_mode)
     daily_pnl_series = _build_daily_cumulative_pnl_series(settlement_rows)
     consistency_report = evaluate_m10_consistency(view, decision_rows, settlement_rows)
     total_filled_usd = sum((row["filled_usd"] for row in decision_rows), _ZERO)
     total_fee_paid_usd = sum((row["fee_paid_usd"] for row in decision_rows), _ZERO)
+    net_pnl = sum((_to_decimal(s.get("net_realized_pnl_usd") if "net_realized_pnl_usd" in s else s.get("realized_pnl_usd")) for s in settlement_rows), _ZERO)
+    net_unsettled = sum((_to_decimal(c.get("net_unsettled_exposure_usd") if "net_unsettled_exposure_usd" in c else c.get("unsettled_exposure_usd")) for c in city_cards), _ZERO)
     model_hashes = _unique_non_empty([risk_panel.model_hash, *(row["model_hash"] for row in decision_rows)])
     config_hashes = _unique_non_empty([*(row["config_hash"] for row in decision_rows), *(str(ev.get("config_hash") or "") for ev in view.p19_events)])
     policy_overdue_count = sum(1 for row in decision_rows if row["policy_overdue"])
@@ -774,7 +850,8 @@ def _assemble_dashboard_model(
         period_p1_outcomes=dict(period_p1_outcomes or {}), total_p1_scanned=total_p1_scanned,
         latest_account_p19=acct_p19, latest_activity_ts_utc=_derive_latest_activity_ts(view, acct_p19),
         target_type_filter=target_type, paper_market_day_usage=dict(paper_market_day_usage or {}),
-        paper_ledger_present=paper_ledger_present,
+        paper_ledger_present=paper_ledger_present, fee_mode=fee_mode,
+        net_realized_pnl_usd=net_pnl, net_unsettled_exposure_usd=net_unsettled,
     )
 
 
@@ -794,6 +871,7 @@ def build_m10_dashboard_model(
     alerts_status_path: Optional[Path] = None,
     target_type: Optional[str] = None,
     paper_ledger_path: Optional[Path] = None,
+    fee_mode: FeeMode = "net",
 ) -> M10DashboardModel:
     """Aggregate read-only `M7` traces, safety limits, and `M9` settlements into an `M10` model."""
     query = P10Query(execution_mode=execution_mode, date_range=date_range, session_id=session_id, station_id=station_id, target_date=None)
@@ -802,7 +880,7 @@ def build_m10_dashboard_model(
         view=view, execution_mode=execution_mode, safety_config_path=safety_config_path, utc_date=utc_date,
         date_range=date_range, model_hash=model_hash, model_frozen=model_frozen,
         risk_panel_override=risk_panel_override, alerts_status_path=alerts_status_path, target_type=target_type,
-        paper_ledger_path=paper_ledger_path,
+        paper_ledger_path=paper_ledger_path, fee_mode=fee_mode,
     )
 
 
@@ -924,13 +1002,15 @@ def render_m10_dashboard_html(
     orders_block, cards_section, shown_rows = _build_orders_and_cards_blocks(
         model, tz_mode=tz_mode, action_filter=action_filter, limit=limit, page=page, base_params=base_params
     )
+    fee_mode = getattr(model, "fee_mode", "net")
+    fee_badge = '<span class="pill pill-info">扣费后净额 Net</span>' if fee_mode == "net" else '<span class="pill pill-pending">未扣费毛额 Gross</span>'
     city_section = (
-        '<section class="card" aria-label="城市与日期独立盘口聚合"><h2>分城市持仓与独立盘口 (含站点当地时间 · 点击展开明细)</h2>'
-        '<p class="note-muted">每日/每盘口独立结算核算，城市汇总不做跨盘口概率平均。</p>'
+        f'<section class="card" aria-label="城市与日期独立盘口聚合"><h2>分城市持仓与独立盘口 (含站点当地时间 · 点击展开明细) {fee_badge}</h2>'
+        '<p class="note-muted">每日/每盘口独立结算核算，城市汇总不做跨盘口概率平均；投入与盈亏随上方净/毛口径切换。</p>'
         f'{render_city_holdings_card(model.city_cards, tz_mode, model.paper_market_day_usage, rp.max_daily_cumulative_usd if rp.execution_mode == "PAPER" else None)}</section>'
     )
     pnl_section = (
-        '<section class="card" aria-label="按结算日累计盈亏曲线"><h2>累计已实现盈亏走势 (按结算日 · 零插值)</h2>'
+        f'<section class="card" aria-label="按结算日累计盈亏曲线"><h2>累计已实现盈亏走势 (按结算日 · 零插值 · {"Gross 毛额" if fee_mode == "gross" else "Net 净额"})</h2>'
         f'{render_light_daily_pnl_svg(model.daily_pnl_series)}</section>'
     )
     body = (

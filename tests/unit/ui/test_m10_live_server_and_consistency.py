@@ -597,3 +597,185 @@ def test_paper_market_day_ledger_cap_safety_gate_reasons_and_city_badge(tmp_path
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_m10_dedup_duplicate_attempt_id_and_decision_id_and_fee_switch(tmp_path: Path) -> None:
+    from src.execution.executor import ExecutionAttemptLog
+    from src.settlement.m9_settler import P9SettlementTruthRecord
+    from src.audit.p19_events import CapitalEventLog
+    from src.ui.m10_view import build_m10_dashboard_model
+
+    audit_root = tmp_path / "audit"
+    cfg_path = _write_safety_yaml(tmp_path / "clob_gateway.yaml", tmp_path / "daily.json")
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+    td = t0.date().isoformat()
+
+    p1_ev = ScanDecisionEvent(**{**_make_p1_ordered("dec-dedup-1", "MISSING_FORECAST", t0).__dict__, "station_id": "KORD", "target_date": td})
+    p3_att = ExecutionAttemptLog(
+        schema_version="p3.v1", attempt_id="att-dedup-1", idempotency_key="k-dedup-1",
+        decision_id="dec-dedup-1", session_id="sess-live", execution_mode="PAPER",
+        capture_replay_mode="REPLAY_P13", replay_source_seq_id=None, latency_injected_ms=0,
+        station_id="KORD", market_id="mkt-live", token_id="tok-yes",
+        model_hash="mh-1", config_hash="ch-live", decision_ts_utc=t0,
+        decision_best_ask=Decimal("0.40"), decision_est_vwap=Decimal("0.40"),
+        decision_qual_depth_shares=Decimal("50"), order_type="IOC_FAK",
+        limit_price=Decimal("0.41"), target_shares=Decimal("10"), target_usd=Decimal("4.50"),
+        submit_ts_utc=t0 + timedelta(seconds=1), final_ts_utc=t0 + timedelta(seconds=2),
+        terminal_status="FILLED", reject_or_abort_reason=None, filled_shares=Decimal("10.00"),
+        filled_usd=Decimal("4.00"), actual_avg_fill_price=Decimal("0.40"),
+        fee_paid_usd=Decimal("0.04"), fill_rate=Decimal("1"),
+        slippage_vs_best_ask=Decimal("0"), slippage_vs_est_vwap=Decimal("0"), execution_legs=(),
+    )
+    p9_ev = P9SettlementTruthRecord(
+        schema_version="p9.v2", settlement_id="settle-dedup-1", settled_ts_utc=t0 + timedelta(seconds=10),
+        session_id="sess-live", execution_mode="PAPER", station_id="KORD", station_timezone="America/Chicago",
+        target_date=td, target_type="TMAX", market_id="mkt-live", winning_bin_id="76-77F",
+        oracle_source="METAR", oracle_source_tier="PRIMARY",
+        day_start_utc=t0 - timedelta(hours=12), settle_close_utc=t0, revision_lock_ts_utc=t0 + timedelta(seconds=5),
+        qualifying_obs_count=10, speci_excluded_count=0, cor_included_count=0, post_lock_cor_ignored_count=0,
+        settled_temp_f_exact=Decimal("30.2"), settled_temp_f_int=30, fallback_to_lowest_bin=False,
+        settled_decision_ids=("dec-dedup-1",),
+    )
+    p19_fill = CapitalEventLog(
+        schema_version="p19.v1", event_id="ev-dedup-fill", event_ts_utc=t0 + timedelta(seconds=3),
+        session_id="sess-live", execution_mode="PAPER", station_id="KORD",
+        event_type="FILL_SETTLE_CONVERSION", light_status="GREEN", tier_pool_usd=6000.0,
+        free_usd_after=5995.96, active_locked_usd_after=0.0,
+        station_realized_pnl_usd=0.0, policy_version="p6-v1", config_hash="ch-live",
+        is_overdue=False, related_ref_id="att-dedup-1", reason="FILL",
+    )
+    p19_ev = CapitalEventLog(
+        schema_version="p19.v1", event_id="ev-dedup-1", event_ts_utc=t0 + timedelta(seconds=11),
+        session_id="sess-live", execution_mode="PAPER", station_id="KORD",
+        event_type="STATION_SETTLED", light_status="GREEN", tier_pool_usd=6000.0,
+        free_usd_after=6005.96, active_locked_usd_after=0.0,
+        station_realized_pnl_usd=5.96, policy_version="p6-v1", config_hash="ch-live",
+        is_overdue=False, related_ref_id="settle-dedup-1", reason="SETTLED",
+    )
+
+    with AsyncAuditLogger(audit_root, execution_mode="PAPER") as logger:
+        logger.log_p1_scan_decision(p1_ev)
+        logger.log_p1_scan_decision(p1_ev)  # duplicate decision_id line
+        logger.log_p3_execution_attempt(p3_att)
+        logger.log_p3_execution_attempt(p3_att)  # duplicate attempt_id line
+        logger.log_p9_settlement_truth(p9_ev)
+        logger.log_p19_capital_event(p19_fill)
+        logger.log_p19_capital_event(p19_ev)
+        logger.flush()
+
+    m_net = build_m10_dashboard_model(audit_root=audit_root, execution_mode="PAPER", safety_config_path=cfg_path)
+    assert m_net.total_filled_usd == Decimal("4.00")
+    assert m_net.total_fee_paid_usd == Decimal("0.04")
+    assert m_net.total_realized_pnl_usd == Decimal("5.96")
+    assert m_net.consistency_report is not None and m_net.consistency_report.overall_status == "PASS"
+    assert "p3_attempts=1" in m_net.consistency_report.checks[2].observed
+
+    m_gross = build_m10_dashboard_model(audit_root=audit_root, execution_mode="PAPER", safety_config_path=cfg_path, fee_mode="gross")
+    assert m_gross.total_realized_pnl_usd == Decimal("6.00")
+    assert m_gross.net_realized_pnl_usd == Decimal("5.96")
+
+    server = create_m10_live_server(host="127.0.0.1", port=0, audit_root=audit_root, execution_mode="PAPER", safety_config=cfg_path)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/"
+    try:
+        with urllib.request.urlopen(base, timeout=5) as r_net:
+            h_net = r_net.read().decode("utf-8")
+        _assert_strictly_readonly_html(h_net, allow_live_poll_script=True)
+        assert "+$5.96" in h_net and "+$11.92" not in h_net
+        assert "$6005.96" in h_net and "上游重启未继承持仓" not in h_net
+        assert "fee=gross" in h_net and "扣费后净额 (Net)" in h_net
+
+        with urllib.request.urlopen(base + "?fee=gross", timeout=5) as r_gross:
+            h_gross = r_gross.read().decode("utf-8")
+        _assert_strictly_readonly_html(h_gross, allow_live_poll_script=True)
+        assert "未扣费 Gross" in h_gross and "+$6.00" in h_gross
+        assert "本区间累计已扣手续费 $0.04" in h_gross
+        assert "$6005.96" in h_gross and "上游重启未继承持仓" not in h_gross
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_live_server_dual_ruler_bjt_and_target_date_filtering(tmp_path: Path) -> None:
+    from src.execution.executor import ExecutionAttemptLog
+    from src.settlement.m9_settler import P9SettlementTruthRecord
+
+    audit_root = tmp_path / "audit"
+    cfg_path = _write_safety_yaml(tmp_path / "clob_gateway.yaml", tmp_path / "daily.json")
+    day1 = "2026-11-27"
+    t_bjt27 = datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc)    # BJT 11-27 23:00 (+08) early fill for target_date=11-27
+    t_bjt28_a = datetime(2026, 11, 27, 18, 0, tzinfo=timezone.utc)  # BJT 11-28 02:00 (+08) fill for target_date=11-27
+    t_bjt28_b = datetime(2026, 11, 28, 1, 0, tzinfo=timezone.utc)   # BJT 11-28 09:00 (+08) cross-UTC fill for target_date=11-27
+    t_d2_own = datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc)   # BJT 11-28 18:00 (+08) fill for target_date=11-28
+    t_settle_bjt29 = datetime(2026, 11, 28, 17, 0, tzinfo=timezone.utc)  # BJT 11-29 01:00 (+08)
+
+    def _att(aid: str, did: str, ts: datetime, shares: str, usd: str, fee: str) -> ExecutionAttemptLog:
+        return ExecutionAttemptLog(
+            schema_version="p3.v1", attempt_id=aid, idempotency_key=f"k-{aid}",
+            decision_id=did, session_id="sess-live", execution_mode="PAPER",
+            capture_replay_mode="REPLAY_P13", replay_source_seq_id=None, latency_injected_ms=0,
+            station_id="KSEA", market_id="mkt-live", token_id="tok-yes",
+            model_hash="mh-1", config_hash="ch-live", decision_ts_utc=ts,
+            decision_best_ask=Decimal("0.40"), decision_est_vwap=Decimal("0.40"),
+            decision_qual_depth_shares=Decimal("50"), order_type="IOC_FAK",
+            limit_price=Decimal("0.41"), target_shares=Decimal(shares), target_usd=Decimal(usd),
+            submit_ts_utc=ts + timedelta(seconds=1), final_ts_utc=ts + timedelta(seconds=2),
+            terminal_status="FILLED", reject_or_abort_reason=None, filled_shares=Decimal(shares),
+            filled_usd=Decimal(usd), actual_avg_fill_price=Decimal("0.40"),
+            fee_paid_usd=Decimal(fee), fill_rate=Decimal("1"),
+            slippage_vs_best_ask=Decimal("0"), slippage_vs_est_vwap=Decimal("0"), execution_legs=(),
+        )
+
+    p1_b27 = ScanDecisionEvent(**{**_make_p1_ordered("dec-b27", "MISSING_FORECAST", t_bjt27).__dict__, "station_id": "KSEA", "target_date": day1, "bin_id": "50-51F"})
+    p1_b28a = ScanDecisionEvent(**{**_make_p1_ordered("dec-b28a", "MISSING_FORECAST", t_bjt28_a).__dict__, "station_id": "KSEA", "target_date": day1, "bin_id": "52-53F"})
+    p1_b28b = ScanDecisionEvent(**{**_make_p1_ordered("dec-b28b", "MISSING_FORECAST", t_bjt28_b).__dict__, "station_id": "KSEA", "target_date": day1, "bin_id": "52-53F"})
+    p1_d2_own = ScanDecisionEvent(**{**_make_p1_ordered("dec-d2-own", "MISSING_FORECAST", t_d2_own).__dict__, "station_id": "KSEA", "target_date": "2026-11-28", "bin_id": "52-53F"})
+    p9_d1 = P9SettlementTruthRecord(
+        schema_version="p9.v2", settlement_id="settle-d1", settled_ts_utc=t_settle_bjt29,
+        session_id="sess-live", execution_mode="PAPER", station_id="KSEA", station_timezone="America/Los_Angeles",
+        target_date=day1, target_type="TMAX", market_id="mkt-live", winning_bin_id="50-51F",
+        oracle_source="METAR", oracle_source_tier="PRIMARY",
+        day_start_utc=t_bjt27 - timedelta(hours=10), settle_close_utc=t_bjt28_b + timedelta(hours=6),
+        revision_lock_ts_utc=t_settle_bjt29 - timedelta(minutes=5),
+        qualifying_obs_count=10, speci_excluded_count=0, cor_included_count=0, post_lock_cor_ignored_count=0,
+        settled_temp_f_exact=Decimal("50.4"), settled_temp_f_int=50, fallback_to_lowest_bin=False,
+        settled_decision_ids=("dec-b27", "dec-b28a", "dec-b28b"),
+    )
+    with AsyncAuditLogger(audit_root, execution_mode="PAPER") as logger:
+        for ev in (p1_b27, p1_b28a, p1_b28b, p1_d2_own):
+            logger.log_p1_scan_decision(ev)
+        logger.log_p3_execution_attempt(_att("att-b27", "dec-b27", t_bjt27, "10.00", "4.00", "0.04"))
+        logger.log_p3_execution_attempt(_att("att-b28a", "dec-b28a", t_bjt28_a, "5.00", "2.00", "0.02"))
+        logger.log_p3_execution_attempt(_att("att-b28b", "dec-b28b", t_bjt28_b, "3.00", "1.00", "0.01"))
+        logger.log_p3_execution_attempt(_att("att-d2-own", "dec-d2-own", t_d2_own, "12.00", "5.00", "0.05"))
+        logger.log_p9_settlement_truth(p9_d1)
+        logger.flush()
+
+    server = create_m10_live_server(host="127.0.0.1", port=0, audit_root=audit_root, execution_mode="PAPER", safety_config=cfg_path)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}/"
+    try:
+        # Ruler 2: target_date=2026-11-27 gets all 3 fills for target_date=2026-11-27 (excl. dec-d2-own): 10 - (4.04+2.02+1.01) = +2.93 net / +3.00 gross
+        with urllib.request.urlopen(base + "?target_date=2026-11-27&fee=net", timeout=5) as r1:
+            h_td = r1.read().decode("utf-8")
+        assert "+$2.93" in h_td and "dec-b27" in h_td and "dec-b28b" in h_td and "dec-d2-own" not in h_td
+        with urllib.request.urlopen(base + "?target_date=2026-11-27&fee=gross", timeout=5) as r2:
+            h_td_g = r2.read().decode("utf-8")
+        assert "+$3.00" in h_td_g and "dec-d2-own" not in h_td_g
+
+        # Ruler 1: BJT day 2026-11-28 (11-27 16:00Z ~ 11-28 16:00Z) excludes t_bjt27 (15:00Z) and t_settle_bjt29 (17:00Z)
+        with urllib.request.urlopen(base + "?date=2026-11-28&fee=net", timeout=5) as r3:
+            h_b28 = r3.read().decode("utf-8")
+        assert "dec-b28a" in h_b28 and "dec-b28b" in h_b28 and "dec-d2-own" in h_b28 and "dec-b27" not in h_b28
+
+        # Ruler 1: BJT day 2026-11-29 (11-28 16:00Z ~ 11-29 16:00Z) includes settlement at 17:00Z and backtraces full cost ($7.07 -> +$2.93 net) without leaking prior orders into order list
+        with urllib.request.urlopen(base + "?date=2026-11-29&fee=net", timeout=5) as r4:
+            h_b29 = r4.read().decode("utf-8")
+        assert "+$2.93" in h_b29 and "dec-b27" not in h_b29 and "dec-b28a" not in h_b29
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
