@@ -1,6 +1,6 @@
 # P8-M10-DESIGN：M10 监控页业务逻辑设计说明（`v1.0`）
 
-- **版本状态注记**：`v1.0`（`2026-11-24` 初建；`2026-11-27` 已对齐 `Batch 2b` 浅色股票终端 UI 改版与懒加载多维筛选；`2026-11-28` 补齐 `/decision` 独立详情页、卡片 1/4 双口径防误导展示及 `_derive_model_hash` 现行实态对齐；历史 `§1–§8` 原文保持冻结不回改）
+- **版本状态注记**：`v1.1`（`2026-11-24` `v1.0` 初建；`2026-11-27` 已对齐 `Batch 2b` 浅色股票终端 UI 改版与懒加载多维筛选；`2026-11-28` 补齐 `/decision` 独立详情页、卡片 1/4 双口径防误导展示及 `_derive_model_hash` 现行实态对齐；`2026-11-29` `v1.1` 追加 `§11` 对齐 `#193` 跨会话结算查找实态并登记 `#194` `fee=net|gross` 手续费口径切换需求规格；历史 `§1–§10` 原文保持冻结不回改）
 - **治理与任务编号**：`P8-M10-DESIGN`｜对应交付任务：**`S3-10`**（`M10` 前台管理界面 `v1`）｜派工单：**`P8-WO-20261123-M10-DOC-DESIGN-v2`**
 - **法定锚点**：[`项目方案 (v3.0) §8.1 M10`](../项目方案和执行文档/项目方案%20(v3.0)：Polymarket%20温度市场量化投注系统.md#81-模块地图m1m10-十模块静态架构--2026-11-18-当前决策)、[`P8-T2-M7-LOGGING v1.1 §2.2/§2.7/§3.2`](P8-T2-M7-LOGGING_日志与审计协议规格_v1.0.md#32-p10m7--m10-前台只读视图兼容约束与正式查询契约v11--s2-04-正文冻结)、[`P8-PROJECT-TASKS v2.5 §2 S3-10`](P8-PROJECT-TASKS_全量任务分解台账.md)
 - **命名与新建文档准入依据（[`项目编号与命名规范 v1.1 §6.5 / §9`](../项目编号与命名规范_20261021.md#6-现役衍生编号与文件--工单命名总表v11-新增)）**：
@@ -264,5 +264,22 @@ daily_ledger_path JSON ──────▶ _read_daily_used_readonly() ──�
 3. **5 项机械式跨模块一致性核验与 6 步因果时间轴（[`src/ui/m10_consistency.py`](../../src/ui/m10_consistency.py) & [`src/ui/m10_view.py`](../../src/ui/m10_view.py)）**：
    - 机械核验 5 项跨流不变量并原样展示布尔与数值偏差：`Order Check`（最小份数与预计实花）、`Forecast FK & Dual Hash`（`P1 -> P17` 外键及 `model_hash / config_hash`）、`P1↔P3 Alignment`（`ORDERED` 与执行尝试对齐）、`P3↔P19 Conservation`（资金三桶零残差守恒）与 `P9↔PnL Reconciliation`（官方结算与已实现净盈亏对齐）；
    - 决策链卡片内嵌 6 步因果时间轴（预报 → `P13` 盘口帧 → `P1` 决策 → `P14 FREEZE` → `P3` 撮合终态 → `P9` 结算），专测 [`tests/unit/ui/test_m10_live_server_and_consistency.py`](../../tests/unit/ui/test_m10_live_server_and_consistency.py) 与 [`tests/unit/decision/test_p1_noise_throttle_and_archive.py`](../../tests/unit/decision/test_p1_noise_throttle_and_archive.py) 全绿通过。
+
+---
+
+## §11 `2026-11-29` 增量演进与待实现需求规格（已对齐 `v1.1`：`#193` 实态与 `#194` 手续费口径开关）
+
+> 遵循历史段落冻结规则，本节追加记录 `2026-11-29` 新增的跨会话结算查找现行实态与 `M10` 手续费展示口径切换规格；本节严格遵守 `§4` 三层只读安全防线，绝不写回 `M7` / `P19` / 网关账本。
+
+1. **跨会话 `P9 settled_decision_ids` 查找现行实态（对应 [`#193`](https://github.com/oasislin/Poly2/issues/193) `CLOSED`，已随 `a422ef7` 落地）**：
+   - `§2.5`、`§5` 与 `§8.2` 原先依赖含 `session_id` 的五元组匹配，在 `00:05Z` 录盘日切后会导致跨会话 `P9` 无法关联前序 `session_id` 成交；
+   - 现已由 [`SettlementLookupIndex`](../../src/ui/m10_formatting.py)（`build_settlement_index` / `find_settlement_for_decision`）统一接管：优先按 `decision_id in settled_decision_ids`（`P9 p9.v2` / `P15 v1.1` 显式外键）精确绑定，仅当 `settled_decision_ids` 为空（历史 `p9.v1` 记录）时回退至**不含 `session_id`** 的四元组 `(station_id, target_date, target_type, market_id)`，二级聚合卡 `_build_city_date_aggregations` 亦同步按四元组核算。
+2. **手续费扣除显示口径切换开关规格（对应 [`#194`](https://github.com/oasislin/Poly2/issues/194) `OPEN`，待前端开发实现）**：
+   - **URL 查询开关与默认值**：在 [`scripts/serve_m10_live.py`](../../scripts/serve_m10_live.py) 与 [`scripts/render_m10_dashboard.py`](../../scripts/render_m10_dashboard.py) 筛选控制条新增纯 `<a>` 超链接参数 `fee`，枚举值为 `net`（**默认**）与 `gross`（保持零 JS / 零表单边界）：
+     - **`fee=net`（默认，显示扣除手续费后净口径）**：`投入成本 = filled_usd + fee_paid_usd`，`已实现净盈亏 = payout_usd - (filled_usd + fee_paid_usd)`；
+     - **`fee=gross`（毛口径 / 不含手续费）**：`毛投入 = filled_usd`，`已实现毛盈亏 = payout_usd - filled_usd`，并在卡片 2 副行旁注本区间累计已扣手续费便于核对。
+   - **渲染隔离约束**：`fee` 参数仅作用于 `M10` 视图展示层聚合与文案标注，不得改动卡片 1 对接 `P19` 真实含费现金流的计算，也不得回写任何原始审计或网关账本文件。
+3. **重复 `attempt_id` 幂等去重缺陷说明（对应 [`#195`](https://github.com/oasislin/Poly2/issues/195) `OPEN`）**：
+   - 经对账核实，`2026-11-27/p3_execution_attempts.jsonl` 第 `372–377` 行因重放未写新水印前重启导致 `3` 条 `attempt_id` 被重复写入两遍；后端 [`recovery.py`](../../src/bankroll/recovery.py) 按 `attempt_id` 去重，`M10` 当前按行遍历未去重导致卡片 2 与卡片 1 产生可量化偏差，属幂等缺陷（Bug，独立于 `#194` `fee=net|gross` 口径开关之外）。
 
 
