@@ -524,11 +524,75 @@ def test_risk_panel_sim_daily_cap_and_chronological_latest_model_hash(tmp_path: 
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/", timeout=5) as resp:
             html_out = resp.read().decode("utf-8")
-        assert "模拟成交 $300.00 / 上限 $250" in html_out
-        assert "网关账本 $0" in html_out
-        assert "超试单日限" in html_out
+        assert "单笔≤$25 · 站盘口日≤$250" in html_out
+        assert "paper_daily_usage.json 缺失或暂无消耗" in html_out
+        assert "超试单日限" not in html_out
         assert "多模型指纹共 2 个" in html_out
         assert 'title="mh-newest-222222222"' in html_out
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_paper_market_day_ledger_cap_safety_gate_reasons_and_city_badge(tmp_path: Path) -> None:
+    import json
+    from src.execution.executor import ExecutionAttemptLog
+
+    audit_root = tmp_path / "audit"
+    cfg_path = _write_safety_yaml(tmp_path / "clob_gateway.yaml", tmp_path / "daily.json")
+    paper_ledger = tmp_path / "paper_daily_usage.json"
+    now_utc = datetime.now(timezone.utc)
+    td = now_utc.date().isoformat()
+    paper_ledger.write_text(json.dumps({f"KORD|{td}": "140.50", f"KMIA|{td}": "130.00"}), encoding="utf-8")
+
+    def _rej_attempt(att_id: str, dec_id: str, station: str, reason: str, ts: datetime) -> ExecutionAttemptLog:
+        return ExecutionAttemptLog(
+            schema_version="p3.v1", attempt_id=att_id, idempotency_key=f"k-{att_id}",
+            decision_id=dec_id, session_id="sess-live", execution_mode="PAPER",
+            capture_replay_mode="REPLAY_P13", replay_source_seq_id=None, latency_injected_ms=0,
+            station_id=station, market_id="mkt-live", token_id="tok-yes",
+            model_hash="mh-1", config_hash="ch-live", decision_ts_utc=ts,
+            decision_best_ask=Decimal("0.40"), decision_est_vwap=Decimal("0.40"),
+            decision_qual_depth_shares=Decimal("50"), order_type="IOC_FAK",
+            limit_price=Decimal("0.41"), target_shares=Decimal("80"), target_usd=Decimal("32.00"),
+            submit_ts_utc=ts, final_ts_utc=ts, terminal_status="REJECTED",
+            reject_or_abort_reason=reason, filled_shares=Decimal("0"), filled_usd=Decimal("0"),
+            actual_avg_fill_price=None, fee_paid_usd=Decimal("0.00000"), fill_rate=Decimal("0"),
+            slippage_vs_best_ask=None, slippage_vs_est_vwap=None, execution_legs=(),
+        )
+
+    with AsyncAuditLogger(audit_root, execution_mode="PAPER") as logger:
+        p1_a = ScanDecisionEvent(**{**_make_p1_ordered("dec-gate-1", "MISSING_FORECAST", now_utc - timedelta(minutes=2)).__dict__, "station_id": "KORD", "target_date": td})
+        p1_b = ScanDecisionEvent(**{**_make_p1_ordered("dec-gate-2", "MISSING_FORECAST", now_utc - timedelta(minutes=1)).__dict__, "station_id": "KMIA", "target_date": td})
+        logger.log_p1_scan_decision(p1_a)
+        logger.log_p1_scan_decision(p1_b)
+        logger.log_p3_execution_attempt(_rej_attempt("att-g1", "dec-gate-1", "KORD", "SAFETY_GATE_SINGLE_ORDER_EXCEEDED", now_utc - timedelta(minutes=2)))
+        logger.log_p3_execution_attempt(_rej_attempt("att-g2", "dec-gate-2", "KMIA", "SAFETY_GATE_DAILY_LIMIT_EXCEEDED", now_utc - timedelta(minutes=1)))
+        logger.flush()
+
+    server = create_m10_live_server(
+        host="127.0.0.1", port=0, audit_root=audit_root, execution_mode="PAPER", safety_config=cfg_path,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/", timeout=5) as resp:
+            html_out = resp.read().decode("utf-8")
+        assert "单笔≤$25 · 站盘口日≤$250" in html_out
+        assert f"最高占用 KORD {td[5:]}: $140.50 / $250" in html_out
+        assert "paper_daily_usage.json" in html_out
+        assert "超站盘口日限" not in html_out
+        assert "站日限 $140.50 / $250" in html_out
+        assert "站日限 $130.00 / $250" in html_out
+        assert "超单笔限额 ($25)" in html_out
+        assert "超单站单盘口日限 ($250)" in html_out
+
+        paper_ledger.write_text(json.dumps({f"KORD|{td}": "140.50", f"KMIA|{td}": "260.00"}), encoding="utf-8")
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_address[1]}/", timeout=5) as resp2:
+            html_over = resp2.read().decode("utf-8")
+        assert "超站盘口日限" in html_over
+        assert f"最高占用 KMIA {td[5:]}: $260.00 / $250" in html_over
     finally:
         server.shutdown()
         server.server_close()

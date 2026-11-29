@@ -178,11 +178,11 @@
 
 ---
 
-### 2.7 `P9 SettlementTruthRecord`（`M9 → M7 / M8` · `v1.0` · `2026-11-23 S3-09` 正式固化）
+### 2.7 `P9 SettlementTruthRecord`（`M9 → M7 / M8` · `v1.1` · `2026-11-29` 升版 `p9.v2`，原 `v1.0` 于 `2026-11-23 S3-09` 固化）
 
-- **语义**：记录经 `M9`（[`src/settlement/m9_settler.py`](../../src/settlement/m9_settler.py)）依 [`ADR-0012 §5`](../adr/ADR-0012：法定结算真值源（NWS%20WRH）、僵尸仓位双轨估值与舍入闭环裁决.md#5-2026-11-19-s1-06--g-15-修订节--世界事实变更跟随当前决策) 计算确立的唯一法定日结算真值、中奖档位与修订锁定时点；同步供 **`M7` 持久化 / `P10` 只读展示**、**`M8` 月度复检（`P8`）** 及 **`M6` `P15` 持仓结算释放** 消费。
-- **核心契约字段（`schema_version = "p9.v1"`）**：
-  - 主键与溯源：`settlement_id: str`（按 `(session_id, station_id, target_date, target_type, market_id)` 确定性 `uuid5`）、`settled_ts_utc: str` (ISO-8601 UTC)、`session_id: str`、`execution_mode: Literal["PAPER", "LIVE"]`；
+- **语义**：记录经 `M9`（[`src/settlement/m9_settler.py`](../../src/settlement/m9_settler.py)）依 [`ADR-0012 §5`](../adr/ADR-0012：法定结算真值源（NWS%20WRH）、僵尸仓位双轨估值与舍入闭环裁决.md#5-2026-11-19-s1-06--g-15-修订节--世界事实变更跟随当前决策) 计算确立的唯一法定日结算真值、中奖档位、所核销订单集合与修订锁定时点；同步供 **`M7` 持久化 / `P10` 只读展示**、**`M8` 月度复检（`P8`）** 及 **`M6` `P15` 持仓结算释放** 消费。
+- **核心契约字段（`schema_version = "p9.v2"`，向下兼容 `p9.v1`）**：
+  - 主键与溯源：`settlement_id: str`（按 `(session_id, station_id, target_date, target_type, market_id)` 确定性 `uuid5`）、`settled_ts_utc: str` (ISO-8601 UTC)、`session_id: str`、`execution_mode: Literal["PAPER", "LIVE"]`、`settled_decision_ids: list[str]`（`p9.v2` 新增，显式列出本次结算核销的 `P1/P3 decision_id` 列表，替代跨会话 5 元组猜测；读取历史 `p9.v1` 时按 `(station_id, target_date, target_type, market_id)` 向后兼容）；
   - 标的与中奖档：`station_id: str`、`station_timezone: str`（IANA `ZoneInfo`）、`target_date: str` (`YYYY-MM-DD`)、`target_type: Literal["TMAX", "TMIN"]`、`market_id: str`、`winning_bin_id: Optional[str]`；
   - 口径与锁窗：`oracle_source: Literal["AWC_ROUTINE_METAR", "WU_FALLBACK_DAILY", "LOWEST_BIN_FALLBACK"]`、`oracle_source_tier: Literal["AWC_METAR_TGROUP", "AWC_METAR_BODY", "WU_DAILY_OBSERVATIONS", "LOWEST_BIN_FALLBACK"]`、`day_start_utc: str`、`settle_close_utc: str`、`revision_lock_ts_utc: str`（次日首条常规 METAR 与次日 `11:59 PM ET` 先到者）；
   - 统计与真值：`qualifying_obs_count: int`、`speci_excluded_count: int`（严格剔除 `SPECI`）、`cor_included_count: int`、`post_lock_cor_ignored_count: int`、`settled_temp_f_exact: Optional[str]`（精确十进制串）、`settled_temp_f_int: Optional[int]`（`.5` 向 $+\infty$ 进位 `floor(x + 0.5)`）、`fallback_to_lowest_bin: bool`、`wu_fallback_reason: Optional[str]`、`record_sha256: str`。

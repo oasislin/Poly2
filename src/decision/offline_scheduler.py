@@ -290,7 +290,8 @@ def _record_filled_claim(
     prev = bucket_map.get(ev.market_id)
     shares = attempt.filled_shares + (prev.held_shares if prev else Decimal("0"))
     cost = attempt.filled_usd + (prev.cost_basis_usd or Decimal("0") if prev else Decimal("0"))
-    bucket_map[ev.market_id] = MarketPositionClaim(ev.market_id, ev.bin_id, shares, cost)
+    dec_ids = tuple(dict.fromkeys([*(prev.decision_ids if prev else ()), str(ev.decision_id)]))
+    bucket_map[ev.market_id] = MarketPositionClaim(ev.market_id, ev.bin_id, shares, cost, decision_ids=dec_ids)
 
 
 def _check_paper_safety_gate_or_reject(

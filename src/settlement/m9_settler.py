@@ -97,11 +97,12 @@ class MarketPositionClaim:
     bin_id: str
     held_shares: Decimal
     cost_basis_usd: Optional[Decimal] = None
+    decision_ids: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class P9SettlementTruthRecord:
-    """Canonical `P9 SettlementTruthRecord v1.0` (`M9 -> M7 / M8`, `schema_version='p9.v1'`)."""
+    """Canonical `P9 SettlementTruthRecord v1.1` (`M9 -> M7 / M8`, `schema_version='p9.v2'`)."""
 
     schema_version: str
     settlement_id: str
@@ -127,6 +128,7 @@ class P9SettlementTruthRecord:
     settled_temp_f_int: Optional[int]
     fallback_to_lowest_bin: bool
     wu_fallback_reason: Optional[str] = None
+    settled_decision_ids: Tuple[str, ...] = ()
 
     def to_dict_without_hash(self) -> Dict[str, Any]:
         return {
@@ -164,6 +166,7 @@ class P9SettlementTruthRecord:
             "settled_temp_f_int": self.settled_temp_f_int,
             "fallback_to_lowest_bin": bool(self.fallback_to_lowest_bin),
             "wu_fallback_reason": self.wu_fallback_reason,
+            "settled_decision_ids": list(self.settled_decision_ids),
         }
 
     def to_json_line(self) -> str:
@@ -314,6 +317,7 @@ class M9SettlementEngine:
         reports: Sequence[RawMetarReport],
         bins: Sequence[SettlementBinSpec],
         as_of_ts_utc: datetime,
+        settled_decision_ids: Sequence[str] = (),
     ) -> P9SettlementTruthRecord:
         code = station_id.strip().upper()
         as_of = ensure_utc_datetime(as_of_ts_utc, field_name="m9.as_of_ts_utc")
@@ -327,6 +331,7 @@ class M9SettlementEngine:
             settle_close_utc=settle_close_utc,
             reports=reports,
         )
+        dec_ids = tuple(dict.fromkeys(str(d) for d in settled_decision_ids if str(d)))
         extreme = _pick_extreme_observation(scan.winners, target_type)
         sid = str(
             uuid.uuid5(_P9_NAMESPACE, f"{session_id}|{code}|{target_date.isoformat()}|{target_type}|{market_id}")
@@ -335,7 +340,7 @@ class M9SettlementEngine:
             f_exact, f_int, tier = extreme
             win_bin = resolve_winning_bin(settled_temp_f_int=f_int, bins=bins, fallback_to_lowest_bin=False)
             return P9SettlementTruthRecord(
-                schema_version="p9.v1",
+                schema_version="p9.v2",
                 settlement_id=sid,
                 settled_ts_utc=as_of,
                 session_id=session_id,
@@ -358,6 +363,7 @@ class M9SettlementEngine:
                 settled_temp_f_exact=f_exact,
                 settled_temp_f_int=f_int,
                 fallback_to_lowest_bin=False,
+                settled_decision_ids=dec_ids,
             )
 
         et_deadline = next_day_et_deadline_utc(target_date)
@@ -379,6 +385,7 @@ class M9SettlementEngine:
             settle_close_utc=settle_close_utc,
             scan=scan,
             bins=bins,
+            settled_decision_ids=dec_ids,
         )
 
     def _evaluate_post_deadline_fallback(
@@ -397,6 +404,7 @@ class M9SettlementEngine:
         settle_close_utc: datetime,
         scan: _MetarDayScan,
         bins: Sequence[SettlementBinSpec],
+        settled_decision_ids: Tuple[str, ...] = (),
     ) -> P9SettlementTruthRecord:
         wu_summary = self._wu_source.fetch_daily(code, target_date) if self._wu_source is not None else None
         wu_temp = (
@@ -409,7 +417,7 @@ class M9SettlementEngine:
             f_int = settle_round_pos_inf(f_exact)
             win_bin = resolve_winning_bin(settled_temp_f_int=f_int, bins=bins, fallback_to_lowest_bin=False)
             return P9SettlementTruthRecord(
-                schema_version="p9.v1",
+                schema_version="p9.v2",
                 settlement_id=sid,
                 settled_ts_utc=as_of,
                 session_id=session_id,
@@ -433,11 +441,12 @@ class M9SettlementEngine:
                 settled_temp_f_int=f_int,
                 fallback_to_lowest_bin=False,
                 wu_fallback_reason=f"ZERO_AWC_METAR_AFTER_ET_LOCK:{wu_summary.source_url}",
+                settled_decision_ids=settled_decision_ids,
             )
 
         low_bin = resolve_winning_bin(settled_temp_f_int=None, bins=bins, fallback_to_lowest_bin=True)
         return P9SettlementTruthRecord(
-            schema_version="p9.v1",
+            schema_version="p9.v2",
             settlement_id=sid,
             settled_ts_utc=as_of,
             session_id=session_id,
@@ -461,6 +470,7 @@ class M9SettlementEngine:
             settled_temp_f_int=None,
             fallback_to_lowest_bin=True,
             wu_fallback_reason="ZERO_AWC_AND_ZERO_WU_AFTER_ET_LOCK",
+            settled_decision_ids=settled_decision_ids,
         )
 
     def settle_and_release_p15(
@@ -488,6 +498,7 @@ class M9SettlementEngine:
             reports=reports,
             bins=bins,
             as_of_ts_utc=as_of_ts_utc,
+            settled_decision_ids=claim.decision_ids,
         )
         if self._audit_logger is not None:
             self._audit_logger.log_p9_settlement_truth(p9)
@@ -499,6 +510,7 @@ class M9SettlementEngine:
             payout_usd=payout,
             settled_ts_utc=p9.settled_ts_utc,
             cost_basis_usd=claim.cost_basis_usd,
+            settled_decision_ids=p9.settled_decision_ids,
         )
         pnl = bankroll.apply_p15_settlement(p15)
         return P15ReleaseOutcome(p9_record=p9, p15_event=p15, realized_pnl_usd=pnl)

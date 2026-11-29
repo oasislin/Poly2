@@ -9,11 +9,14 @@ from urllib.parse import urlencode
 
 from src.ui.m10_consistency import ChainTimelineVerification, M10ConsistencyReport, render_chain_timeline_html
 from src.ui.m10_formatting import (
+    SettlementLookupIndex,
     TimezoneMode,
+    build_settlement_index,
     describe_decision_plain,
     describe_heartbeat_text,
     describe_watchdog_freshness,
     esc,
+    find_settlement_for_decision,
     format_dual_ts,
     format_station_now,
     format_target_type_label,
@@ -104,7 +107,7 @@ def _resolve_tier_pool_usd(model: Any) -> Decimal:
     for ev in reversed(model.p19_rows):
         if ev.get("tier_pool_usd") is not None:
             return Decimal(str(ev["tier_pool_usd"]))
-    return Decimal("2000")
+    return Decimal("6000")
 
 
 def _render_kpi_cash_and_pnl(model: Any) -> str:
@@ -154,6 +157,62 @@ def _format_risk_model_summary(model: Any) -> str:
     return f"<code>{esc(rp.model_hash or '-')}</code> ({'FROZEN' if rp.model_frozen else 'UNFROZEN'})"
 
 
+def _select_paper_cap_target(
+    model: Any, max_daily: Decimal
+) -> Tuple[Optional[str], Decimal, int, int, bool]:
+    paper_usage: Mapping[str, Decimal] = getattr(model, "paper_market_day_usage", None) or {}
+    if not paper_usage:
+        return None, _ZERO, 0, 0, False
+    active_keys = {
+        f"{c.get('station_id')}|{m.get('target_date')}"
+        for c in getattr(model, "city_cards", ()) or ()
+        for m in c.get("market_rows", ()) or ()
+        if c.get("station_id") and m.get("target_date")
+    }
+    over_items = [(k, v) for k, v in paper_usage.items() if v > max_daily]
+    scoped_items = [(k, v) for k, v in paper_usage.items() if k in active_keys]
+    pool = over_items or scoped_items or list(paper_usage.items())
+    top_key, top_used = max(pool, key=lambda kv: kv[1])
+    scoped_cnt = len(scoped_items) if scoped_items else len(paper_usage)
+    return top_key, top_used, scoped_cnt, len(paper_usage), bool(over_items)
+
+
+def _render_risk_card_html(model: Any) -> str:
+    rp = model.risk_panel
+    max_daily = rp.max_daily_cumulative_usd
+    if rp.execution_mode == "PAPER":
+        top_key, top_used, scoped_cnt, total_cnt, over_cap = _select_paper_cap_target(model, max_daily)
+        if getattr(model, "paper_ledger_present", False) and top_key is not None:
+            st, td = (top_key.split("|", 1) + [""])[:2]
+            td_short = td[5:] if len(td) == 10 else td
+            used_for_pct = top_used
+            badge = ' <span class="pill pill-loss">超站盘口日限</span>' if over_cap else ""
+            main_txt = f"单笔≤${esc(rp.max_single_order_usd)} · 站盘口日≤${esc(max_daily)}{badge}"
+            cnt_txt = f"当前 {scoped_cnt}/{total_cnt} 个盘口" if scoped_cnt != total_cnt else f"共 {total_cnt} 个盘口在控"
+            cap_line = f"最高占用 {esc(st)} {esc(td_short)}: ${esc(top_used)} / ${esc(max_daily)} · {cnt_txt} · 账本: paper_daily_usage.json"
+        elif rp.daily_used_usd > _ZERO:
+            used_for_pct, over_cap = rp.daily_used_usd, rp.daily_used_usd > max_daily
+            main_txt = f"单笔≤${esc(rp.max_single_order_usd)} · 日余 ${esc(rp.daily_remaining_usd)}"
+            cap_line = f"日已用 ${esc(rp.daily_used_usd)} / ${esc(max_daily)}"
+        else:
+            used_for_pct, over_cap = _ZERO, False
+            main_txt = f"单笔≤${esc(rp.max_single_order_usd)} · 站盘口日≤${esc(max_daily)}"
+            cap_line = f"paper_daily_usage.json 缺失或暂无消耗 · 区间累计成交 ${esc(model.total_filled_usd)}"
+    else:
+        used_for_pct, over_cap = rp.daily_used_usd, rp.daily_used_usd > max_daily
+        main_txt = f"单笔≤${esc(rp.max_single_order_usd)} · 日余 ${esc(rp.daily_remaining_usd)}"
+        cap_line = f"日已用 ${esc(rp.daily_used_usd)} / ${esc(max_daily)}"
+    pct = max(0.0, min(100.0, float(used_for_pct / max_daily) * 100.0)) if max_daily > _ZERO else 0.0
+    bar_style = f"width:{pct:.1f}%;background:#dc2626" if over_cap else f"width:{pct:.1f}%"
+    return (
+        '<div class="kpi-card" aria-label="风险参数面板">'
+        '<div class="kpi-title">风险参数面板 (只读硬限额与冻结锁)</div>'
+        f'<div class="kpi-main" style="font-size:18px">{main_txt}</div>'
+        f'<div class="meter"><div class="meter-fill" style="{bar_style}"></div></div>'
+        f'<div class="kpi-sub">{cap_line} · {_format_risk_model_summary(model)}</div></div>'
+    )
+
+
 def _render_kpi_funnel_and_risk(model: Any, live_meta: Optional[Mapping[str, Any]]) -> str:
     outcomes: Mapping[str, int] = getattr(model, "period_p1_outcomes", None) or {}
     total_scans = getattr(model, "total_p1_scanned", None)
@@ -162,30 +221,13 @@ def _render_kpi_funnel_and_risk(model: Any, live_meta: Optional[Mapping[str, Any
     ordered_n = outcomes.get("ORDERED") if outcomes else sum(1 for r in model.decision_rows if r.get("decision_outcome") == "ORDERED")
     filled_rows = [r for r in model.decision_rows if r.get("terminal_status") in ("FILLED", "PARTIAL")]
     p3_rows = [r for r in model.decision_rows if int(r.get("attempt_count") or 0) > 0]
-    rp = model.risk_panel
-    use_sim_cap = rp.execution_mode == "PAPER" and rp.daily_used_usd <= _ZERO and model.total_filled_usd > _ZERO
-    used_usd = model.total_filled_usd if use_sim_cap else rp.daily_used_usd
-    rem_usd = max(_ZERO, rp.max_daily_cumulative_usd - used_usd) if use_sim_cap else rp.daily_remaining_usd
-    over_cap = use_sim_cap and used_usd > rp.max_daily_cumulative_usd
-    pct = max(0.0, min(100.0, float(used_usd / rp.max_daily_cumulative_usd) * 100.0)) if rp.max_daily_cumulative_usd > _ZERO else 0.0
-    bar_style = f"width:{pct:.1f}%;background:#dc2626" if over_cap else f"width:{pct:.1f}%"
-    over_badge = ' <span class="pill pill-loss">超试单日限</span>' if over_cap else ""
-    cap_line = (
-        f"模拟成交 ${esc(used_usd)} / 上限 ${esc(rp.max_daily_cumulative_usd)} (网关账本 $0 · P18 未走 CLOB 网关)"
-        if use_sim_cap
-        else f"日已用 ${esc(rp.daily_used_usd)} / ${esc(rp.max_daily_cumulative_usd)}"
-    )
     del live_meta
     return (
         '<div class="kpi-card">'
         '<div class="kpi-title">区间成交与下单漏斗 (全量无截断)</div>'
         f'<div class="kpi-main pos">{len(filled_rows)} 笔成交 <span style="font-size:15px">(${esc(model.total_filled_usd)})</span></div>'
         f'<div class="kpi-sub">下单尝试 {len(p3_rows)} 次 · 触发信号 {ordered_n} 次 · 累计扫描 {total_scans} 次</div></div>'
-        '<div class="kpi-card" aria-label="风险参数面板">'
-        '<div class="kpi-title">风险参数面板 (只读硬限额与冻结锁)</div>'
-        f'<div class="kpi-main" style="font-size:18px">单笔≤${esc(rp.max_single_order_usd)} · {"模拟余" if use_sim_cap else "日余"} ${esc(rem_usd)}{over_badge}</div>'
-        f'<div class="meter"><div class="meter-fill" style="{bar_style}"></div></div>'
-        f'<div class="kpi-sub">{cap_line} · {_format_risk_model_summary(model)}</div></div>'
+        + _render_risk_card_html(model)
     )
 
 
@@ -248,11 +290,8 @@ def render_unified_orders_table(
     total_pages = max(1, (total_n + page_size - 1) // page_size) if (page_size and total_n) else 1
     safe_p = max(1, min(total_pages, int(page)))
     page_rows = all_matched[(safe_p - 1) * page_size : safe_p * page_size] if page_size is not None else all_matched
-    settle_map = {
-        (str(s.get("session_id") or ""), str(s.get("station_id") or ""), str(s.get("target_date") or ""), str(s.get("target_type") or ""), str(s.get("market_id") or "")): s
-        for s in model.settlement_rows
-    }
-    trs = "\n".join(_render_unified_order_row(r, settle_map, tz_mode, base_params) for r in page_rows)
+    settle_index = build_settlement_index(model.settlement_rows)
+    trs = "\n".join(_render_unified_order_row(r, settle_index, tz_mode, base_params) for r in page_rows)
     pager = render_pagination_bar(base_params, page=safe_p, total_pages=total_pages, total_items=total_n, anchor="#recent-filled-table")
     body = (
         f'{pager}<div class="table-scroll"><table><thead><tr>'
@@ -273,20 +312,20 @@ def render_unified_orders_table(
 
 def _render_unified_order_row(
     r: Mapping[str, Any],
-    settle_map: Mapping[Tuple[str, str, str, str, str], Mapping[str, Any]],
+    settle_index: SettlementLookupIndex,
     tz_mode: TimezoneMode,
     base_params: Optional[Mapping[str, str]],
 ) -> str:
     st_id = str(r.get("station_id") or "")
     dec_id = str(r.get("decision_id") or "")
     badge_txt, badge_cls, why_txt = describe_decision_plain(r)
-    key = (str(r.get("session_id") or ""), st_id, str(r.get("target_date") or ""), str(r.get("target_type") or ""), str(r.get("market_id") or ""))
-    s = settle_map.get(key)
+    has_fill = Decimal(str(r.get("filled_shares") or 0)) > _ZERO
+    s = find_settlement_for_decision(r, settle_index) if has_fill else None
     if s is not None:
         pnl = Decimal(str(s.get("realized_pnl_usd") or 0))
         settle_cell = f'<span class="pill {"pill-win" if pnl >= _ZERO else "pill-loss"}">已结算 {_fmt_signed_usd(pnl)}</span>'
     else:
-        settle_cell = '<span class="pill pill-pending">待结算</span>'
+        settle_cell = '<span class="pill pill-pending">待结算</span>' if has_fill else '<span class="muted">-</span>'
     sz = r.get("sizing_stage") if isinstance(r.get("sizing_stage"), Mapping) else {}
     amt_cell = f'<strong>${esc(r.get("filled_usd"))}</strong> <span class="muted">(费 ${esc(r.get("fee_paid_usd"))})</span>' if Decimal(str(r.get("filled_shares") or 0)) > _ZERO else f'<span class="muted">目标 ${esc(sz.get("target_slice_usd") or 0)}</span>'
     if base_params:
@@ -324,11 +363,8 @@ def render_recent_filled_table(
     total_pages = max(1, (total_f + page_size - 1) // page_size) if (page_size and total_f) else 1
     safe_p = max(1, page)
     page_rows = filled[(safe_p - 1) * page_size : safe_p * page_size] if page_size is not None else filled
-    settle_map = {
-        (str(s.get("session_id") or ""), str(s.get("station_id") or ""), str(s.get("target_date") or ""), str(s.get("target_type") or ""), str(s.get("market_id") or "")): s
-        for s in model.settlement_rows
-    }
-    trs = "\n".join(_render_recent_filled_row(r, settle_map, tz_mode, shown_ids=shown_ids, base_params=base_params) for r in page_rows)
+    settle_index = build_settlement_index(model.settlement_rows)
+    trs = "\n".join(_render_recent_filled_row(r, settle_index, tz_mode, shown_ids=shown_ids, base_params=base_params) for r in page_rows)
     pager = render_pagination_bar(base_params, page=min(safe_p, total_pages), total_pages=total_pages, total_items=total_f, anchor="#recent-filled-table")
     if page_rows:
         body = (
@@ -351,7 +387,7 @@ def render_recent_filled_table(
 
 def _render_recent_filled_row(
     r: Mapping[str, Any],
-    settle_map: Mapping[Tuple[str, str, str, str, str], Mapping[str, Any]],
+    settle_index: SettlementLookupIndex,
     tz_mode: TimezoneMode,
     *,
     shown_ids: Optional[set[str]] = None,
@@ -359,8 +395,7 @@ def _render_recent_filled_row(
 ) -> str:
     st_id = str(r.get("station_id") or "")
     dec_id = str(r.get("decision_id") or "")
-    key = (str(r.get("session_id") or ""), st_id, str(r.get("target_date") or ""), str(r.get("target_type") or ""), str(r.get("market_id") or ""))
-    s = settle_map.get(key)
+    s = find_settlement_for_decision(r, settle_index)
     if s is not None:
         pnl = Decimal(str(s.get("realized_pnl_usd") or 0))
         settle_cell = f'<span class="pill {"pill-win" if pnl >= _ZERO else "pill-loss"}">已结算 {_fmt_signed_usd(pnl)}</span>'
@@ -385,7 +420,12 @@ def _render_recent_filled_row(
     )
 
 
-def render_city_holdings_card(city_cards: Sequence[Mapping[str, Any]], tz_mode: TimezoneMode) -> str:
+def render_city_holdings_card(
+    city_cards: Sequence[Mapping[str, Any]],
+    tz_mode: TimezoneMode,
+    paper_usage: Optional[Mapping[str, Decimal]] = None,
+    max_daily_usd: Optional[Decimal] = None,
+) -> str:
     """Render collapsed-by-default city holdings watchlist with non-empty markets sorted first."""
     if not city_cards:
         return '<div class="empty">当前筛选范围内暂无城市盘口记录。</div>'
@@ -397,7 +437,7 @@ def render_city_holdings_card(city_cards: Sequence[Mapping[str, Any]], tz_mode: 
         unsettled = Decimal(str(city.get("unsettled_exposure_usd", 0)))
         mrows = sorted(city.get("market_rows", ()), key=lambda m: str(m.get("target_date") or ""), reverse=True)
         mrows.sort(key=lambda m: 1 if m.get("is_empty_market") else 0)
-        day_blocks = [_render_market_day_item(mrow, tz_mode) for mrow in mrows]
+        day_blocks = [_render_market_day_item(mrow, tz_mode, paper_usage, max_daily_usd) for mrow in mrows]
         blocks.append(
             f'<details id="city-{esc(st_id)}" class="city-card"><summary>'
             f'<strong>{esc(format_station_now(st_id, now_utc))}</strong> · '
@@ -411,7 +451,12 @@ def render_city_holdings_card(city_cards: Sequence[Mapping[str, Any]], tz_mode: 
     return "\n".join(blocks)
 
 
-def _render_market_day_item(mrow: Mapping[str, Any], tz_mode: TimezoneMode) -> str:
+def _render_market_day_item(
+    mrow: Mapping[str, Any],
+    tz_mode: TimezoneMode,
+    paper_usage: Optional[Mapping[str, Decimal]] = None,
+    max_daily_usd: Optional[Decimal] = None,
+) -> str:
     del tz_mode
     pnl_val = mrow.get("realized_pnl_usd")
     pnl_text = f"${pnl_val}" if pnl_val is not None else "-"
@@ -420,6 +465,12 @@ def _render_market_day_item(mrow: Mapping[str, Any], tz_mode: TimezoneMode) -> s
     out_cls = "pill-win" if outcome == "WIN" else ("pill-loss" if outcome == "LOSS" else "pill-empty")
     empty_tag = ' <span class="pill pill-empty">空盘口（有决策未成交）</span>' if mrow.get("is_empty_market") else ""
     split_tag = ' <span class="pill pill-split">同日多盘口独立核算</span>' if mrow.get("multi_market_same_day") else ""
+    mkey = f"{mrow.get('station_id')}|{mrow.get('target_date')}"
+    cap_tag = ""
+    if paper_usage and max_daily_usd and mkey in paper_usage:
+        used = paper_usage[mkey]
+        cap_cls = "pill-loss" if used > max_daily_usd else "pill-info"
+        cap_tag = f' <span class="pill {cap_cls}">站日限 ${esc(used)} / ${esc(max_daily_usd)}</span>'
     dec_ids = mrow.get("decision_ids") or ()
     sample_decs = ", ".join(str(x) for x in dec_ids[:3]) or "-"
     suffix_cnt = f" 等 {len(dec_ids)} 条" if len(dec_ids) > 3 else ""
@@ -429,7 +480,7 @@ def _render_market_day_item(mrow: Mapping[str, Any], tz_mode: TimezoneMode) -> s
         f'{esc(mrow.get("target_date"))} · {esc(format_target_type_label(mrow.get("target_type")))} | '
         f'投入 ${esc(mrow.get("invested_usd"))} | 盈亏 {esc(pnl_text)} | '
         f'<span class="pill {st_cls}">{esc(mrow.get("settlement_status"))}</span> '
-        f'<span class="pill {out_cls}">{esc(outcome)}</span>{empty_tag}{split_tag}</summary>'
+        f'<span class="pill {out_cls}">{esc(outcome)}</span>{cap_tag}{empty_tag}{split_tag}</summary>'
         '<div class="market-day-detail">'
         f'market=<code>{esc(mrow.get("market_id") or "-")}</code> | '
         f'session=<code>{esc(mrow.get("session_id") or "-")}</code> | '

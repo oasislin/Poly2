@@ -9,7 +9,7 @@ import html
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from src.audit.p10_reader import DecisionJoinChain, P10SessionView
-from src.ui.m10_formatting import TimezoneMode, esc, format_dual_ts
+from src.ui.m10_formatting import TimezoneMode, build_settlement_index, esc, find_settlement_for_decision, format_dual_ts
 
 CheckStatus = Literal["PASS", "WARN", "FAIL"]
 _ZERO = Decimal("0")
@@ -272,24 +272,12 @@ def evaluate_m10_consistency(
 ) -> M10ConsistencyReport:
     """Mechanically verify execution order and cross-stream consistency from raw M7 traces."""
     del decision_rows  # kept for clean uniform signature with M10DashboardModel builders
-    settle_by_scope = {
-        (
-            str(s.get("session_id") or ""),
-            str(s.get("station_id") or ""),
-            str(s.get("target_date") or ""),
-            str(s.get("target_type") or ""),
-            str(s.get("market_id") or ""),
-        ): s
-        for s in settlement_rows
-    }
+    settle_index = build_settlement_index(settlement_rows)
     chain_map: Dict[str, ChainTimelineVerification] = {}
     for ch in view.joined_chains:
         p1 = ch.p1_record
-        scope = (
-            str(p1.get("session_id") or ""), str(p1.get("station_id") or ""),
-            str(p1.get("target_date") or ""), str(p1.get("target_type") or ""), str(p1.get("market_id") or ""),
-        )
-        chain_map[ch.decision_id] = _check_chain_order_and_fields(ch, settle_by_scope.get(scope))
+        settle_row = find_settlement_for_decision(p1, settle_index)
+        chain_map[ch.decision_id] = _check_chain_order_and_fields(ch, settle_row)
 
     vers = tuple(chain_map.values())
     checks = (

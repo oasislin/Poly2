@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import html
-from typing import Any, Dict, Literal, Mapping, Optional, Tuple
+from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from src.data_processing.constants import STATION_METADATA
@@ -130,6 +131,12 @@ def format_target_type_label(target_type: Optional[str]) -> str:
     return tt or "-"
 
 
+_SAFETY_GATE_REASONS: Mapping[str, Tuple[str, str]] = {
+    "SAFETY_GATE_SINGLE_ORDER_EXCEEDED": ("超单笔限额", "超单笔限额 ($25)"),
+    "SAFETY_GATE_DAILY_LIMIT_EXCEEDED": ("超盘口日限", "超单站单盘口日限 ($250)"),
+}
+
+
 def describe_decision_plain(row: Mapping[str, Any]) -> Tuple[str, str, str]:
     """Return `(badge_text, badge_cls, plain_reason)` without altering raw data."""
     term = str(row.get("terminal_status") or "-")
@@ -137,6 +144,9 @@ def describe_decision_plain(row: Mapping[str, Any]) -> Tuple[str, str, str]:
     sz = row.get("sizing_stage") if isinstance(row.get("sizing_stage"), Mapping) else {}
     pe = row.get("prob_edge_stage") if isinstance(row.get("prob_edge_stage"), Mapping) else {}
     reason = str(sz.get("reject_reason") or "").strip()
+    if reason in _SAFETY_GATE_REASONS:
+        badge, desc = _SAFETY_GATE_REASONS[reason]
+        return badge, "pill-loss", desc
     if term == "FILLED":
         return "已成交", "pill-win", f"模型概率高于卖价且盘口撮合成功，成交 ${row.get('filled_usd')}"
     if term == "PARTIAL":
@@ -196,3 +206,48 @@ def describe_heartbeat_text(
     if sec <= 3600:
         return f"近期活跃 · {sec // 60} 分钟前", "pill-pending"
     return f"最近记录于 {sec // 3600} 小时前", "pill-empty"
+
+
+@dataclass(frozen=True)
+class SettlementLookupIndex:
+    """Primary `decision_id` (`p9.v2`) index with `(station, date, type, market)` fallback (`p9.v1`)."""
+
+    by_decision_id: Mapping[str, Mapping[str, Any]]
+    by_market_scope: Mapping[Tuple[str, str, str, str], Mapping[str, Any]]
+
+
+def build_settlement_index(settlement_rows: Sequence[Mapping[str, Any]]) -> SettlementLookupIndex:
+    """Build shared M10 settlement index without binding temporary `session_id`."""
+    by_dec: Dict[str, Mapping[str, Any]] = {}
+    by_mkt: Dict[Tuple[str, str, str, str], Mapping[str, Any]] = {}
+    for row in settlement_rows:
+        for dec_id in row.get("settled_decision_ids") or ():
+            if dec_id:
+                by_dec[str(dec_id)] = row
+        mkt_key = (
+            str(row.get("station_id") or ""),
+            str(row.get("target_date") or ""),
+            str(row.get("target_type") or ""),
+            str(row.get("market_id") or ""),
+        )
+        by_mkt[mkt_key] = row
+    return SettlementLookupIndex(by_decision_id=by_dec, by_market_scope=by_mkt)
+
+
+def find_settlement_for_decision(
+    row: Mapping[str, Any], index: SettlementLookupIndex
+) -> Optional[Mapping[str, Any]]:
+    """Lookup settlement record by explicit `decision_id`, falling back only for legacy `p9.v1`."""
+    dec_id = str(row.get("decision_id") or "")
+    if dec_id and dec_id in index.by_decision_id:
+        return index.by_decision_id[dec_id]
+    mkt_key = (
+        str(row.get("station_id") or ""),
+        str(row.get("target_date") or ""),
+        str(row.get("target_type") or ""),
+        str(row.get("market_id") or ""),
+    )
+    cand = index.by_market_scope.get(mkt_key)
+    if cand is not None and not (cand.get("settled_decision_ids") or ()):
+        return cand
+    return None

@@ -41,7 +41,7 @@ from src.ui.m10_consistency import (
     evaluate_m10_consistency,
     render_consistency_panel_html,
 )
-from src.ui.m10_formatting import TimezoneMode, esc
+from src.ui.m10_formatting import TimezoneMode, build_settlement_index, esc, find_settlement_for_decision
 from src.ui.m10_theme import build_light_stylesheet, render_light_daily_pnl_svg
 
 _ZERO = Decimal("0")
@@ -80,6 +80,8 @@ class M10DashboardModel:
     latest_account_p19: Optional[Dict[str, Any]] = None
     latest_activity_ts_utc: Optional[str] = None
     target_type_filter: Optional[str] = None
+    paper_market_day_usage: Mapping[str, Decimal] = field(default_factory=dict)
+    paper_ledger_present: bool = False
 
 
 def _read_alerts_status_readonly(alerts_status_path: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -112,6 +114,35 @@ def _read_daily_used_readonly(ledger_path: Path, utc_day: date) -> Decimal:
     if not isinstance(raw, dict):
         return _ZERO
     return _to_decimal(raw.get(utc_day.isoformat()), _ZERO)
+
+
+def _read_paper_market_day_ledger_readonly(ledger_path: Path) -> Tuple[bool, Dict[str, Decimal]]:
+    if not ledger_path.is_file():
+        return False, {}
+    try:
+        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False, {}
+    if not isinstance(raw, dict):
+        return False, {}
+    out: Dict[str, Decimal] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and "|" in key:
+            out[key] = _to_decimal(val, _ZERO)
+    return True, out
+
+
+def _resolve_paper_ledger(
+    execution_mode: ExecutionMode,
+    paper_ledger_path: Optional[Path],
+    safety_daily_path: Optional[Path],
+) -> Tuple[bool, Dict[str, Decimal]]:
+    if execution_mode != "PAPER":
+        return False, {}
+    target = paper_ledger_path or (safety_daily_path.parent / "paper_daily_usage.json" if safety_daily_path else None)
+    if target is None:
+        return False, {}
+    return _read_paper_market_day_ledger_readonly(target)
 
 
 def _derive_circuit_status(p3_events: Sequence[Dict[str, Any]]) -> Tuple[bool, int]:
@@ -281,7 +312,7 @@ def _extract_sizing_stage(
     headroom = _to_decimal_or_none(p1.get("headroom_d"))
     target_slice = _to_decimal_or_none(p1.get("target_slice_usd"))
     reject_reason = p1.get("reject_reason") if p1.get("reject_reason") is not None else p1.get("gateway_reject_reason")
-    if reject_reason is None:
+    if not reject_reason:
         reject_reason = next(
             (str(a["reject_or_abort_reason"]) for a in attempt_recs if a.get("reject_or_abort_reason")),
             None,
@@ -389,17 +420,14 @@ def _build_decision_rows(chains: Sequence[DecisionJoinChain]) -> Tuple[Dict[str,
 def _matches_p9_settlement_scope(row: Dict[str, Any], p9: Dict[str, Any]) -> bool:
     if row["filled_shares"] <= _ZERO:
         return False
-    p9_session = str(p9.get("session_id") or "")
-    p9_station = str(p9.get("station_id") or "")
-    p9_target_date = str(p9.get("target_date") or "")
-    p9_target_type = str(p9.get("target_type") or "")
-    p9_market_id = str(p9.get("market_id") or "")
+    settled_ids = tuple(str(d) for d in (p9.get("settled_decision_ids") or ()) if str(d))
+    if settled_ids:
+        return str(row.get("decision_id") or "") in settled_ids
     return (
-        row["session_id"] == p9_session
-        and row["station_id"] == p9_station
-        and row["target_date"] == p9_target_date
-        and row["target_type"] == p9_target_type
-        and row["market_id"] == p9_market_id
+        str(row.get("station_id") or "") == str(p9.get("station_id") or "")
+        and str(row.get("target_date") or "") == str(p9.get("target_date") or "")
+        and str(row.get("target_type") or "") == str(p9.get("target_type") or "")
+        and str(row.get("market_id") or "") == str(p9.get("market_id") or "")
     )
 
 
@@ -448,6 +476,7 @@ def _build_settlement_rows(
         rows.append(
             {
                 "settlement_id": sid,
+                "settled_decision_ids": tuple(str(d) for d in (p9.get("settled_decision_ids") or ()) if str(d)),
                 "session_id": str(p9.get("session_id") or ""),
                 "settled_ts_utc": str(p9.get("settled_ts_utc") or ""),
                 "station_id": st_id,
@@ -486,10 +515,9 @@ def _build_city_date_aggregations(
     Domain invariant: each daily/market scope is independent; city totals only sum
     monetary amounts and counts (never cross-market probability or win-rate averaging).
     """
-    decisions_by_scope: Dict[Tuple[str, str, str, str, str], List[Dict[str, Any]]] = {}
+    decisions_by_scope: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
     for row in decision_rows:
         scope = (
-            str(row.get("session_id") or ""),
             str(row.get("station_id") or ""),
             str(row.get("target_date") or ""),
             str(row.get("target_type") or ""),
@@ -497,31 +525,28 @@ def _build_city_date_aggregations(
         )
         decisions_by_scope.setdefault(scope, []).append(row)
 
-    settle_by_scope: Dict[Tuple[str, str, str, str, str], Dict[str, Any]] = {}
-    for s in settlement_rows:
-        scope = (
-            str(s.get("session_id") or ""),
-            str(s.get("station_id") or ""),
-            str(s.get("target_date") or ""),
-            str(s.get("target_type") or ""),
-            str(s.get("market_id") or ""),
-        )
-        settle_by_scope[scope] = s
+    settle_index = build_settlement_index(settlement_rows)
+    settle_by_scope: Dict[Tuple[str, str, str, str], Dict[str, Any]] = dict(settle_index.by_market_scope)
 
     all_scopes = sorted(
         set(decisions_by_scope.keys()) | set(settle_by_scope.keys()),
-        key=lambda sc: (sc[1], sc[2], sc[3], sc[4], sc[0]),
+        key=lambda sc: (sc[0], sc[1], sc[2], sc[3]),
     )
 
     scopes_per_station_day: Dict[Tuple[str, str], int] = {}
-    for _, st_id, t_date, _, _ in all_scopes:
+    for st_id, t_date, _, _ in all_scopes:
         scopes_per_station_day[(st_id, t_date)] = scopes_per_station_day.get((st_id, t_date), 0) + 1
 
     by_station: Dict[str, List[Dict[str, Any]]] = {}
     for scope in all_scopes:
-        session_id, st_id, t_date, t_type, market_id = scope
+        st_id, t_date, t_type, market_id = scope
         scope_decs = decisions_by_scope.get(scope, [])
-        p9 = settle_by_scope.get(scope)
+        p9 = next((find_settlement_for_decision(d, settle_index) for d in scope_decs if find_settlement_for_decision(d, settle_index) is not None), None)
+        if p9 is None:
+            cand = settle_by_scope.get(scope)
+            if cand is not None and (not scope_decs or not (cand.get("settled_decision_ids") or ())):
+                p9 = cand
+        session_id = str(scope_decs[0].get("session_id") or "") if scope_decs else (str(p9.get("session_id") or "") if p9 is not None else "")
 
         total_shares = sum((_to_decimal(d.get("filled_shares")) for d in scope_decs), _ZERO)
         if scope_decs:
@@ -686,13 +711,16 @@ def build_m10_dashboard_model_from_view(
     period_p1_outcomes: Optional[Mapping[str, int]] = None,
     total_p1_scanned: Optional[int] = None,
     latest_account_p19: Optional[Dict[str, Any]] = None,
+    paper_ledger_path: Optional[Path] = None,
 ) -> M10DashboardModel:
     """Build an `M10DashboardModel` from a pre-loaded `P10SessionView` (shared by CLI & live cache)."""
     scoped_view = _filter_view_by_target_type(view, target_type)
+    safety_daily_path: Optional[Path] = None
     if risk_panel_override is not None:
         risk_panel = risk_panel_override
     else:
         safety = load_gateway_safety_config(safety_config_path)
+        safety_daily_path = safety.daily_ledger_path
         ledger_day = utc_date or (date_range[1] if date_range is not None else datetime.now(timezone.utc).date())
         daily_used = _read_daily_used_readonly(safety.daily_ledger_path, ledger_day)
         daily_remaining = max(_ZERO, safety.max_daily_cumulative_usd - daily_used)
@@ -704,9 +732,10 @@ def build_m10_dashboard_model_from_view(
             light_status=_derive_light_status(scoped_view), model_hash=_derive_model_hash(scoped_view, model_hash),
             model_frozen=model_frozen, safety_config_sha256=safety.config_sha256,
         )
+    paper_present, paper_usage = _resolve_paper_ledger(execution_mode, paper_ledger_path, safety_daily_path)
     return _assemble_dashboard_model(
-        scoped_view, execution_mode, risk_panel, alerts_status_path,
-        target_type, period_p1_outcomes, total_p1_scanned, latest_account_p19,
+        scoped_view, execution_mode, risk_panel, alerts_status_path, target_type,
+        period_p1_outcomes, total_p1_scanned, latest_account_p19, paper_usage, paper_present,
     )
 
 
@@ -719,6 +748,8 @@ def _assemble_dashboard_model(
     period_p1_outcomes: Optional[Mapping[str, int]],
     total_p1_scanned: Optional[int],
     latest_account_p19: Optional[Dict[str, Any]],
+    paper_market_day_usage: Optional[Mapping[str, Decimal]] = None,
+    paper_ledger_present: bool = False,
 ) -> M10DashboardModel:
     decision_rows = _build_decision_rows(view.joined_chains)
     settlement_rows, total_realized_pnl_usd = _build_settlement_rows(view, decision_rows)
@@ -742,7 +773,8 @@ def _assemble_dashboard_model(
         alerts_status=_read_alerts_status_readonly(alerts_status_path), consistency_report=consistency_report,
         period_p1_outcomes=dict(period_p1_outcomes or {}), total_p1_scanned=total_p1_scanned,
         latest_account_p19=acct_p19, latest_activity_ts_utc=_derive_latest_activity_ts(view, acct_p19),
-        target_type_filter=target_type,
+        target_type_filter=target_type, paper_market_day_usage=dict(paper_market_day_usage or {}),
+        paper_ledger_present=paper_ledger_present,
     )
 
 
@@ -761,6 +793,7 @@ def build_m10_dashboard_model(
     risk_panel_override: Optional[GatewayRiskPanelSnapshot] = None,
     alerts_status_path: Optional[Path] = None,
     target_type: Optional[str] = None,
+    paper_ledger_path: Optional[Path] = None,
 ) -> M10DashboardModel:
     """Aggregate read-only `M7` traces, safety limits, and `M9` settlements into an `M10` model."""
     query = P10Query(execution_mode=execution_mode, date_range=date_range, session_id=session_id, station_id=station_id, target_date=None)
@@ -769,6 +802,7 @@ def build_m10_dashboard_model(
         view=view, execution_mode=execution_mode, safety_config_path=safety_config_path, utc_date=utc_date,
         date_range=date_range, model_hash=model_hash, model_frozen=model_frozen,
         risk_panel_override=risk_panel_override, alerts_status_path=alerts_status_path, target_type=target_type,
+        paper_ledger_path=paper_ledger_path,
     )
 
 
@@ -781,10 +815,7 @@ def _render_decision_cards_section(
     page: int = 1,
     base_params: Optional[Mapping[str, str]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    settle_by_scope = {
-        (str(s.get("session_id") or ""), str(s.get("station_id") or ""), str(s.get("target_date") or ""), str(s.get("target_type") or ""), str(s.get("market_id") or "")): s
-        for s in model.settlement_rows
-    }
+    settle_index = build_settlement_index(model.settlement_rows)
     ver_by_id = model.consistency_report.chain_verifications if model.consistency_report else {}
     all_matched = filter_and_sort_display_rows(model.decision_rows, action_filter=action_filter, limit=None)
     page_size = max(1, int(limit)) if limit is not None else None
@@ -795,7 +826,7 @@ def _render_decision_cards_section(
     cards_html = "\n".join(
         render_decision_story_card(
             r,
-            settle_by_scope.get((str(r.get("session_id") or ""), str(r.get("station_id") or ""), str(r.get("target_date") or ""), str(r.get("target_type") or ""), str(r.get("market_id") or ""))),
+            find_settlement_for_decision(r, settle_index),
             ver_by_id.get(str(r.get("decision_id") or "")),
             tz_mode=tz_mode,
             default_open=(idx < auto_open_n),
@@ -830,13 +861,9 @@ def render_decision_detail_html(
             f'<a href="{esc(back_url)}" class="pill pill-active">← 返回监控主页</a></div>'
         )
     else:
-        settle_by_scope = {
-            (str(s.get("session_id") or ""), str(s.get("station_id") or ""), str(s.get("target_date") or ""), str(s.get("target_type") or ""), str(s.get("market_id") or "")): s
-            for s in model.settlement_rows
-        }
-        s_key = (str(row.get("session_id") or ""), str(row.get("station_id") or ""), str(row.get("target_date") or ""), str(row.get("target_type") or ""), str(row.get("market_id") or ""))
+        settle_index = build_settlement_index(model.settlement_rows)
         ver = model.consistency_report.chain_verifications.get(decision_id) if model.consistency_report else None
-        card_html = render_decision_story_card(row, settle_by_scope.get(s_key), ver, tz_mode=tz_mode, default_open=True)
+        card_html = render_decision_story_card(row, find_settlement_for_decision(row, settle_index), ver, tz_mode=tz_mode, default_open=True)
         inner = (
             '<div class="card ticker-bar" aria-label="风险参数面板">'
             f'<div><strong>单笔因果全链路详情</strong> · <code>{esc(decision_id)}</code></div>'
@@ -900,7 +927,7 @@ def render_m10_dashboard_html(
     city_section = (
         '<section class="card" aria-label="城市与日期独立盘口聚合"><h2>分城市持仓与独立盘口 (含站点当地时间 · 点击展开明细)</h2>'
         '<p class="note-muted">每日/每盘口独立结算核算，城市汇总不做跨盘口概率平均。</p>'
-        f'{render_city_holdings_card(model.city_cards, tz_mode)}</section>'
+        f'{render_city_holdings_card(model.city_cards, tz_mode, model.paper_market_day_usage, rp.max_daily_cumulative_usd if rp.execution_mode == "PAPER" else None)}</section>'
     )
     pnl_section = (
         '<section class="card" aria-label="按结算日累计盈亏曲线"><h2>累计已实现盈亏走势 (按结算日 · 零插值)</h2>'

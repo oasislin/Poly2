@@ -694,7 +694,8 @@ def test_s311_m5_p18_matching_150ms_bankroll_p14_and_m9_p9_p15_settlement(tmp_pa
     assert p3_obj["schema_version"] == "p3.v1" and p3_obj["latency_injected_ms"] == 150
     assert p3_obj["terminal_status"] == "FILLED"
     p9_obj = json.loads(p9_lines[0])
-    assert p9_obj["schema_version"] == "p9.v1" and p9_obj["settled_temp_f_int"] == 59
+    assert p9_obj["schema_version"] == "p9.v2" and p9_obj["settled_temp_f_int"] == 59
+    assert p3_obj["decision_id"] in p9_obj["settled_decision_ids"]
     assert p9_obj["speci_excluded_count"] == 1 and p9_obj["winning_bin_id"] == "58-59F"
     snap = mgr.snapshot_state()
     assert snap.conservation_residual_usd == Decimal("0")

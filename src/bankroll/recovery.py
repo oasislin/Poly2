@@ -121,12 +121,17 @@ def _accumulate_claim(
     bin_id: str,
     shares: Decimal,
     cost: Decimal,
+    decision_id: Optional[str] = None,
 ) -> None:
     bucket = open_claims.setdefault(mkey, {})
     prev = bucket.get(market_id)
     new_shares = shares + (prev.held_shares if prev else _ZERO)
     new_cost = cost + (prev.cost_basis_usd or _ZERO if prev else _ZERO)
-    bucket[market_id] = MarketPositionClaim(market_id, bin_id, new_shares, new_cost)
+    raw_ids = list(prev.decision_ids if prev else ())
+    if decision_id:
+        raw_ids.append(decision_id)
+    dec_ids = tuple(dict.fromkeys(raw_ids))
+    bucket[market_id] = MarketPositionClaim(market_id, bin_id, new_shares, new_cost, decision_ids=dec_ids)
 
 
 def recover_bankroll_and_claims_from_audit(
@@ -159,7 +164,7 @@ def recover_bankroll_and_claims_from_audit(
             mk = (st_id, mkt_id)
             open_held[mk] = open_held.get(mk, _ZERO) + filled_usd
             open_fee[mk] = open_fee.get(mk, _ZERO) + fee_usd
-            _accumulate_claim(open_claims, mkey, mkt_id, bin_id, shares, filled_usd)
+            _accumulate_claim(open_claims, mkey, mkt_id, bin_id, shares, filled_usd, decision_id=str(att.get("decision_id") or ""))
     return RecoveredAuditState(
         seen_p17_ids=seen_p17, settled_p9_keys=set(p9_by_key.keys()), open_claims=open_claims,
         open_held_by_market=open_held, open_fee_by_market=open_fee, total_fee_paid_usd=total_fee,

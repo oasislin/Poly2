@@ -305,7 +305,12 @@ def test_m9_p15_release_updates_bankroll_conserves_fees_and_forbids_legacy_wu(tm
             station_id="KORD",
             target_date=d,
             target_type="TMAX",
-            claim=MarketPositionClaim(market_id="mkt-win", bin_id="bin-58-59", held_shares=Decimal("40.00")),
+            claim=MarketPositionClaim(
+                market_id="mkt-win",
+                bin_id="bin-58-59",
+                held_shares=Decimal("40.00"),
+                decision_ids=("d-win", "d-win-extra"),
+            ),
             reports=reports,
             bins=bins,
             bankroll=mgr,
@@ -325,6 +330,9 @@ def test_m9_p15_release_updates_bankroll_conserves_fees_and_forbids_legacy_wu(tm
         )
         logger.flush()
 
+    assert out_win.p9_record.schema_version == "p9.v2"
+    assert out_win.p9_record.settled_decision_ids == ("d-win", "d-win-extra")
+    assert out_win.p15_event.settled_decision_ids == ("d-win", "d-win-extra")
     assert out_win.p9_record.winning_bin_id == "bin-58-59"
     assert out_win.p15_event.payout_usd == Decimal("40.00")
     assert out_win.realized_pnl_usd == Decimal("20.00")

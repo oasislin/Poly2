@@ -1567,4 +1567,80 @@ def test_m10_light_theme_target_type_filter_and_dual_timezone(tmp_path: Path) ->
     assert "EST" in html_tmin or "EDT" in html_tmin
 
 
+def test_m10_cross_session_p9_v2_settled_decision_ids_and_v1_fallback(tmp_path: Path) -> None:
+    from src.ui.m10_view import build_m10_dashboard_model, render_m10_dashboard_html
+
+    audit_root = tmp_path / "m7_cross"
+    cfg_path = _write_safety_yaml(tmp_path / "gw.yaml", tmp_path / "usage.json", mode="PAPER")
+    _write_signed_stream(
+        audit_root / "PAPER/2026-11-27/p17_forecast_snapshots.jsonl",
+        [{"schema_version": "p17.v3", "execution_mode": "PAPER", "session_id": "rec-day1", "station_id": "KORD", "forecast_id": "fc-cross", "model_hash": "mh-c", "config_hash": "ch-c"}],
+    )
+    p1_v2 = _sample_p1(decision_id="dec-v2-day1", session_id="rec-day1-a", station_id="KORD", target_date="2026-11-27", market_id="mkt-v2", bin_id="bin-58-59")
+    p1_v1 = _sample_p1(decision_id="dec-v1-day1", session_id="rec-day1-b", station_id="KMIA", target_date="2026-11-27", market_id="mkt-v1", bin_id="bin-70-71")
+    _write_signed_stream(audit_root / "PAPER/2026-11-27/p1_scan_decisions.jsonl", [p1_v2, p1_v1])
+    _write_signed_stream(
+        audit_root / "PAPER/2026-11-27/p3_execution_attempts.jsonl",
+        [
+            _sample_p3_attempt(decision_id="dec-v2-day1", attempt_id="att-v2", session_id="rec-day1-a", station_id="KORD", market_id="mkt-v2", terminal_status="FILLED", filled_shares="20.00", filled_usd="5.00", fee_paid_usd="0.02", final_ts_utc="2026-11-27T12:00:05+00:00"),
+            _sample_p3_attempt(decision_id="dec-v1-day1", attempt_id="att-v1", session_id="rec-day1-b", station_id="KMIA", market_id="mkt-v1", terminal_status="FILLED", filled_shares="10.00", filled_usd="4.00", fee_paid_usd="0.01", final_ts_utc="2026-11-27T12:00:05+00:00"),
+        ],
+    )
+    _write_signed_stream(
+        audit_root / "PAPER/2026-11-28/p9_settlement_truths.jsonl",
+        [
+            {
+                "schema_version": "p9.v2",
+                "settlement_id": "sid-v2-cross",
+                "settled_ts_utc": "2026-11-28T12:00:00+00:00",
+                "session_id": "rec-day2",
+                "execution_mode": "PAPER",
+                "station_id": "KORD",
+                "station_timezone": "America/Chicago",
+                "target_date": "2026-11-27",
+                "target_type": "TMAX",
+                "market_id": "mkt-v2",
+                "winning_bin_id": "bin-58-59",
+                "oracle_source": "AWC_ROUTINE_METAR",
+                "oracle_source_tier": "AWC_METAR_TGROUP",
+                "settled_temp_f_int": 59,
+                "fallback_to_lowest_bin": False,
+                "settled_decision_ids": ["dec-v2-day1"],
+            },
+            {
+                "schema_version": "p9.v1",
+                "settlement_id": "sid-v1-cross",
+                "settled_ts_utc": "2026-11-28T12:00:00+00:00",
+                "session_id": "rec-day2",
+                "execution_mode": "PAPER",
+                "station_id": "KMIA",
+                "station_timezone": "America/New_York",
+                "target_date": "2026-11-27",
+                "target_type": "TMAX",
+                "market_id": "mkt-v1",
+                "winning_bin_id": "bin-74-75",
+                "oracle_source": "AWC_ROUTINE_METAR",
+                "oracle_source_tier": "AWC_METAR_TGROUP",
+                "settled_temp_f_int": 75,
+                "fallback_to_lowest_bin": False,
+            },
+        ],
+    )
+
+    model = build_m10_dashboard_model(audit_root=audit_root, execution_mode="PAPER", safety_config_path=cfg_path)
+    by_sid = {r["settlement_id"]: r for r in model.settlement_rows}
+    assert by_sid["sid-v2-cross"]["reconciled"] is True
+    assert by_sid["sid-v2-cross"]["settled_decision_ids"] == ("dec-v2-day1",)
+    assert by_sid["sid-v2-cross"]["realized_pnl_usd"] == Decimal("14.98")
+    assert by_sid["sid-v1-cross"]["reconciled"] is True
+    assert by_sid["sid-v1-cross"]["realized_pnl_usd"] == Decimal("-4.01")
+    assert model.total_realized_pnl_usd == Decimal("10.97")
+    assert all(c["unsettled_exposure_usd"] == Decimal("0") for c in model.city_cards)
+    html_out = render_m10_dashboard_html(model)
+    _assert_strictly_readonly_html(html_out)
+    assert "已结算 2 盘口 (胜 1 场)" in html_out
+    assert "已结算 +$14.98" in html_out
+    assert "已结算 -$4.01" in html_out
+
+
 

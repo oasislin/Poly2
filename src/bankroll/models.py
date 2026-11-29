@@ -125,7 +125,7 @@ class TierStepUpEvent:
 
 @dataclass(frozen=True)
 class P15SettlementEvent:
-    """`P15 SettlementEvent` port (`M9 -> M6`, reserved for `S3-09`)."""
+    """`P15 SettlementEvent` port (`M9 -> M6`, `v1.1` with explicit `settled_decision_ids`)."""
 
     settlement_id: str
     station_id: str
@@ -133,6 +133,7 @@ class P15SettlementEvent:
     payout_usd: Decimal
     settled_ts_utc: datetime
     cost_basis_usd: Optional[Decimal] = None
+    settled_decision_ids: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.settlement_id:
