@@ -262,6 +262,31 @@ def test_consistency_verifier_detects_pass_and_failures() -> None:
     assert by_name["3."] == "FAIL"
     assert by_name["4."] == "FAIL"
 
+    # Zero-position synthetic p9-* archive should NOT trigger WARN; real unreconciled market STILL warns.
+    zero_archive_row = {
+        "settlement_id": "sid-zero-1",
+        "settled_decision_ids": (),
+        "station_id": "KATL",
+        "target_date": "2026-11-26",
+        "target_type": "TMAX",
+        "market_id": "p9-KATL-2026-11-26",
+        "payout_usd": Decimal("0"),
+        "net_cost_basis_usd": Decimal("0"),
+        "net_realized_pnl_usd": Decimal("0"),
+        "matched_decision_count": 0,
+        "reconciled": False,
+    }
+    archive_report = evaluate_m10_consistency(ok_view, (), (zero_archive_row,))
+    assert archive_report.overall_status == "PASS"
+    assert archive_report.checks[4].status == "PASS"
+    assert "unreconciled=0, zero_pos_archives=1" in archive_report.checks[4].observed
+
+    real_unrec_row = {**zero_archive_row, "settlement_id": "sid-real-1", "market_id": "7338479"}
+    warn_report = evaluate_m10_consistency(ok_view, (), (zero_archive_row, real_unrec_row))
+    assert warn_report.overall_status == "WARN"
+    assert warn_report.checks[4].status == "WARN"
+    assert "unreconciled=1, zero_pos_archives=1" in warn_report.checks[4].observed
+
 
 def test_live_server_filters_lazy_period_and_filled_priority(tmp_path: Path) -> None:
     from src.execution.executor import ExecutionAttemptLog

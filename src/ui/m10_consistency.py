@@ -249,6 +249,22 @@ def _eval_capital_conservation(view: P10SessionView) -> ConsistencyCheckItem:
     )
 
 
+def _is_zero_pos_station_archive(
+    row: Mapping[str, Any],
+    *,
+    payout: Decimal,
+    cost: Decimal,
+    pnl: Decimal,
+) -> bool:
+    """Return True for synthetic zero-position station P9 archives (market_id='p9-...')."""
+    market_id = str(row.get("market_id") or "")
+    if not market_id.startswith("p9-"):
+        return False
+    if row.get("settled_decision_ids") or row.get("matched_decision_count", 0) > 0:
+        return False
+    return payout == _ZERO and cost == _ZERO and pnl == _ZERO
+
+
 def _eval_settlement_reconciliation(settlement_rows: Sequence[Mapping[str, Any]]) -> ConsistencyCheckItem:
     if not settlement_rows:
         return ConsistencyCheckItem(
@@ -259,20 +275,27 @@ def _eval_settlement_reconciliation(settlement_rows: Sequence[Mapping[str, Any]]
         )
     mismatch = 0
     unreconciled = 0
+    zero_pos_archives = 0
     for row in settlement_rows:
-        if not row.get("reconciled"):
-            unreconciled += 1
         payout = _to_dec(row.get("payout_usd")) or _ZERO
         cost = _to_dec(row.get("net_cost_basis_usd") if "net_cost_basis_usd" in row else row.get("cost_basis_usd")) or _ZERO
         pnl = _to_dec(row.get("net_realized_pnl_usd") if "net_realized_pnl_usd" in row else row.get("realized_pnl_usd")) or _ZERO
+        if not row.get("reconciled"):
+            if _is_zero_pos_station_archive(row, payout=payout, cost=cost, pnl=pnl):
+                zero_pos_archives += 1
+            else:
+                unreconciled += 1
         if row.get("matched_decision_count", 0) > 0 and abs((payout - cost) - pnl) > Decimal("0.0001"):
             mismatch += 1
     status: CheckStatus = "FAIL" if mismatch > 0 else ("WARN" if unreconciled > 0 else "PASS")
+    observed = f"settled_rows={len(settlement_rows)}, pnl_mismatch={mismatch}, unreconciled={unreconciled}"
+    if zero_pos_archives > 0:
+        observed += f", zero_pos_archives={zero_pos_archives}"
     return ConsistencyCheckItem(
         name="5. 结算->盈亏对账一致 (P9 vs M6/P15)",
         status=status,
-        observed=f"settled_rows={len(settlement_rows)}, pnl_mismatch={mismatch}, unreconciled={unreconciled}",
-        rule="FAIL if pnl_mismatch > 0; WARN if unreconciled > 0; else PASS",
+        observed=observed,
+        rule="FAIL if pnl_mismatch > 0; WARN if unreconciled > 0 (excl. zero-pos p9-* archives); else PASS",
     )
 
 

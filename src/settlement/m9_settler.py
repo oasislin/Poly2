@@ -19,14 +19,16 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
-from typing import Any, Dict, List, Literal, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Mapping, Optional, Protocol, Sequence, Tuple
 import uuid
 from zoneinfo import ZoneInfo
 
 from src.audit.audit_logger import AsyncAuditLogger
 from src.audit.p19_events import ExecutionMode
-from src.bankroll.manager import BankrollAccountManager
 from src.bankroll.models import P15SettlementEvent
+
+if TYPE_CHECKING:
+    from src.bankroll.manager import BankrollAccountManager
 from src.data_acquisition.settlement_metar_stream import (
     RawMetarReport,
     SettlementIsomorphicParser,

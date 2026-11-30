@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Set, Tuple
 
 from src.audit.p10_reader import (
     P10Query,
@@ -16,7 +16,9 @@ from src.audit.p10_reader import (
     read_verified_jsonl_file,
 )
 from src.audit.p19_events import ExecutionMode
-from src.settlement.m9_settler import MarketPositionClaim
+
+if TYPE_CHECKING:
+    from src.settlement.m9_settler import MarketPositionClaim
 
 _ZERO = Decimal("0")
 
@@ -165,6 +167,8 @@ def _accumulate_claim(
     cost: Decimal,
     decision_id: Optional[str] = None,
 ) -> None:
+    from src.settlement.m9_settler import MarketPositionClaim
+
     bucket = open_claims.setdefault(mkey, {})
     prev = bucket.get(market_id)
     raw_ids = list(prev.decision_ids if prev else ())

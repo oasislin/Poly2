@@ -13,8 +13,10 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
+from src.data_processing.constants import ACTIVE_10_STATIONS
 
-VALID_STATIONS = {"ZSPD", "KDEN", "KBKF", "KLGA", "KORD", "KMIA", "KDAL"}
+# Admit Active 10 production universe plus legacy Phase 1 stations used by historical/unit fixtures.
+VALID_STATIONS = set(ACTIVE_10_STATIONS) | {"ZSPD", "KDEN", "KBKF"}
 ALLOWED_5_MEMBERS = [0, 1, 2, 3, 4]
 
 

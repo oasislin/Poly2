@@ -355,3 +355,22 @@ def test_m9_p15_release_updates_bankroll_conserves_fees_and_forbids_legacy_wu(tm
                 assert all("wunderground" not in a.name for a in node.names)
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert "wunderground" not in node.module
+
+
+def test_m9_and_bankroll_recovery_import_order_no_circular_import() -> None:
+    """Verify `m9_settler` and `bankroll.recovery` import cleanly in either order (#196)."""
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[3]
+    for stmt in (
+        "from src.settlement.m9_settler import P9SettlementTruthRecord, MarketPositionClaim",
+        "from src.bankroll.recovery import recover_bankroll_and_claims_from_audit; from src.settlement.m9_settler import M9SettlementEngine",
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-c", stmt],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"Import order failed ({stmt}): {proc.stderr}"

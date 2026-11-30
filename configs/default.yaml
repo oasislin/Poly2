@@ -1,15 +1,26 @@
-# Default configuration aligned with v5.9.2 execution specification
+# Default configuration for legacy/offline pipeline CLI (`scripts/run_poly_pipeline.py`).
+# Note: Production PAPER / M3 / M4 / M5 / M10 daemons do NOT read this file;
+# they read `configs/clob_gateway.yaml`, `configs/passive_book_recorder.example.yaml`,
+# and `configs/policy_ledger.json`.
+# Stations below are aligned with `ACTIVE_10_STATIONS` (`src/data_processing/constants.py`).
 
 env: default
 
 data:
   stations:
-    - KLGA
     - KORD
-    - KBKF
-    - ZSPD
+    - KLGA
+    - KATL
+    - KDAL
+    - KSEA
+    - KLAX
+    - KHOU
+    - KMIA
+    - KSFO
+    - KAUS
   suspended_stations:
     - KDEN # Blocked by M0'-Audit-001 (Mismatch with Polymarket settlement)
+    - KBKF # Excluded from Active 10 calibration matrix (`ACTIVE_10_STATIONS`)
   members:
     - 0
     - 1

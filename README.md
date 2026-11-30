@@ -148,7 +148,7 @@
 
 ```
 Poly Way2/
-├── configs/                     # 系统配置文件 (default.yaml, dev.yaml, test.yaml)
+├── configs/                     # 配置目录：旧/离线 CLI (default.yaml, dev.yaml, test.yaml) 与产线配置 (clob_gateway.yaml, policy_ledger.json 等)
 ├── data/
 │   ├── processed/calib-dataset-v2.0/  # 生产级统一校准数据集 (Parquet 因子库)
 │   ├── models/                  # 960 个生产模型资产 (.pkl)
