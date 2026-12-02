@@ -63,8 +63,11 @@ class BankrollAccountManager:
         self._free_usd = config.initial_pool_usd
         self._peak_equity_usd = config.initial_pool_usd
         self._drawdown_brake_enabled = bool(
-            config.full_deployment
-            or config.initial_pool_usd > config.drawdown_activation_threshold_usd
+            not config.disable_loss_brakes
+            and (
+                config.full_deployment
+                or config.initial_pool_usd > config.drawdown_activation_threshold_usd
+            )
         )
         self._drawdown_brake_tripped = False
         self._frozen_by_decision: Dict[str, _FrozenLot] = {}
@@ -186,7 +189,7 @@ class BankrollAccountManager:
         """Silently restore pre-restart ledger & open positions from M7 logs (zero P19 emitted)."""
         if tier_pool_usd is not None:
             self._tier_pool_usd = to_bankroll_decimal(tier_pool_usd, name="restore.tier_pool_usd")
-            if self._tier_pool_usd > self._config.drawdown_activation_threshold_usd:
+            if self._tier_pool_usd > self._config.drawdown_activation_threshold_usd and not self._config.disable_loss_brakes:
                 self._drawdown_brake_enabled = True
         self._held_by_market = {k: to_bankroll_decimal(v, name="restore.held") for k, v in open_held_by_market.items() if v > Decimal("0")}
         self._fee_by_market = {k: to_bankroll_decimal(v, name="restore.fee") for k, v in open_fee_by_market.items() if v > Decimal("0")}
@@ -199,7 +202,10 @@ class BankrollAccountManager:
             self._settled_p15_ids.update({str(k): to_bankroll_decimal(v, name="restore.p15_pnl") for k, v in settled_p15_ids.items()})
         if light_status is not None:
             self._light_status = light_status
-        self._tripped_stations = {st for st, pnl in self._realized_pnl_by_station.items() if pnl <= -self._config.station_loss_gate_usd}
+        self._tripped_stations = (
+            set() if self._config.disable_loss_brakes
+            else {st for st, pnl in self._realized_pnl_by_station.items() if pnl <= -self._config.station_loss_gate_usd}
+        )
         if self.conservation_residual_usd != Decimal("0"):
             raise ValueError(f"Restored ledger failed conservation: residual={self.conservation_residual_usd}")
 
@@ -291,7 +297,7 @@ class BankrollAccountManager:
             step_up.is_full_deployment
             or step_up.added_usd > Decimal("0")
             or self._tier_pool_usd > self._config.drawdown_activation_threshold_usd
-        ):
+        ) and not self._config.disable_loss_brakes:
             self._drawdown_brake_enabled = True
         self._emit_p19(
             ts_utc=step_up.emitted_ts_utc,
@@ -422,7 +428,11 @@ class BankrollAccountManager:
         ref_id: str,
     ) -> None:
         station_pnl = self._realized_pnl_by_station.get(station_id, Decimal("0"))
-        if station_id not in self._tripped_stations and station_pnl <= -self._config.station_loss_gate_usd:
+        if (
+            not self._config.disable_loss_brakes
+            and station_id not in self._tripped_stations
+            and station_pnl <= -self._config.station_loss_gate_usd
+        ):
             self._tripped_stations.add(station_id)
             self._emit_p19(
                 ts_utc=ts_utc,

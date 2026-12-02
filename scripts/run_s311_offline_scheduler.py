@@ -200,6 +200,7 @@ def _build_real_session_runner(
             policy_version=policy_bundle.policy_version, config_hash=policy_bundle.config_hash,
             is_overdue=policy_bundle.is_overdue, initial_pool_usd=pool_usd,
             drawdown_activation_threshold_usd=pool_usd,
+            disable_loss_brakes=bool(getattr(args, "disable_paper_loss_brakes", False)),
         ),
         p19_sink=lambda ev: sink_ref[0](ev) if sink_ref[0] is not None else None,
     )
@@ -375,6 +376,10 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-paper-safety-gate", dest="enable_paper_safety_gate", action="store_false")
     parser.add_argument("--paper-daily-ledger", type=Path, default=DEFAULT_PAPER_DAILY_LEDGER_PATH)
     parser.add_argument("--initial-pool-usd", type=str, default="6000")
+    parser.add_argument(
+        "--disable-paper-loss-brakes", dest="disable_paper_loss_brakes", action="store_true", default=False,
+        help="PAPER only: disable station -$500 gate and 25%% account drawdown brake (rejected in LIVE).",
+    )
     return parser.parse_args(argv)
 
 

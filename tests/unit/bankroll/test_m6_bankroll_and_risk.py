@@ -142,6 +142,39 @@ def test_station_loss_gate_trips_in_exempt_phase_without_p16_or_autoclose() -> N
     assert [e.event_type for e in events if e.event_type == "STATION_LOSS_GATE_TRIP"] == ["STATION_LOSS_GATE_TRIP"]
 
 
+def test_paper_disable_loss_brakes_keeps_trading_and_live_is_rejected() -> None:
+    """PAPER-only opt-out: neither station -$500 gate nor 25% account brake trips; LIVE must reject."""
+    t0 = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
+    cfg = BankrollConfig(
+        session_id="sess-nobrake", execution_mode="PAPER", policy_version="p6.v2",
+        config_hash="8173bc6e03015b22", initial_pool_usd=Decimal("2000"),
+        full_deployment=True, disable_loss_brakes=True,
+    )
+    mgr = BankrollAccountManager(cfg)
+    assert mgr.freeze_for_order(FreezeRequest("d-a", "i-a", "KMIA", "mkt-a", "ta", Decimal("500"), t0)).accepted
+    mgr.settle_order_fill(FillSettleLoopback("d-a", "a-a", "KMIA", "mkt-a", Decimal("500"), "FILLED", t0 + timedelta(seconds=1)))
+    mgr.apply_p15_settlement(P15SettlementEvent("s-a", "KMIA", "mkt-a", Decimal("0"), t0 + timedelta(hours=1)))
+    snap = mgr.snapshot_state()
+    assert snap.tripped_station_gates == ()
+    assert snap.drawdown_brake_enabled is False and snap.drawdown_brake_tripped is False
+    q = mgr.query_quota(QuotaQuery("KMIA", "mkt-new", "tn", "p6.v2"))
+    assert not q.station_loss_gate_tripped and q.blocked_reason is None and q.b_eff_headroom_usd == 500.0
+
+    # restore path must not re-trip stations either
+    mgr2 = BankrollAccountManager(cfg)
+    mgr2.restore_from_audit_history(
+        open_held_by_market={}, open_fee_by_market={}, total_fee_paid_usd=Decimal("0"),
+        realized_pnl_by_station={"KMIA": Decimal("-600")}, tier_pool_usd=Decimal("2000"),
+    )
+    assert mgr2.snapshot_state().tripped_station_gates == ()
+
+    with pytest.raises(ValueError, match="disable_loss_brakes"):
+        BankrollConfig(
+            session_id="s", execution_mode="LIVE", policy_version="p", config_hash="h",
+            disable_loss_brakes=True,
+        )
+
+
 def test_drawdown_brake_dual_activation_paths_and_existing_held_preserved() -> None:
     t0 = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
     # Path 1: <= $2,000 exempt phase -> $600 loss (30% > 25%) does NOT trip account brake

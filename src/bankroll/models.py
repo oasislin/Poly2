@@ -165,8 +165,11 @@ class BankrollConfig:
     drawdown_brake_ratio: Decimal = Decimal("0.25")
     drawdown_activation_threshold_usd: Decimal = Decimal("2000")
     full_deployment: bool = False
+    disable_loss_brakes: bool = False  # PAPER-only opt-out of station -$500 gate and 25% drawdown brake
 
     def __post_init__(self) -> None:
+        if self.disable_loss_brakes and self.execution_mode != "PAPER":
+            raise ValueError("disable_loss_brakes is permitted only when execution_mode == 'PAPER'")
         pool = to_bankroll_decimal(self.initial_pool_usd, name="BankrollConfig.initial_pool_usd")
         cap = to_bankroll_decimal(self.station_cap_usd, name="BankrollConfig.station_cap_usd")
         gate = to_bankroll_decimal(self.station_loss_gate_usd, name="BankrollConfig.station_loss_gate_usd")
