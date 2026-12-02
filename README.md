@@ -1,16 +1,17 @@
 # Polymarket 温度预测与量化套利系统
 
 > [!NOTE]
-> **[2026-11-28 已对齐 [`项目方案 (v3.0) §8`](docs/项目方案和执行文档/项目方案%20(v3.0)：Polymarket%20温度市场量化投注系统.md#8-模块地图与协议层总索引v30-后-α-十模块静态结构与-p1p19-契约--2026-11-18-当前决策) 与 [`PROJECT_TASKS.md v1.0`](docs/PROJECT_TASKS.md)（`DONE = 27/33`；去 `P8` 化主台账）]**：
-> - **当前实盘前产线态势（`PAPER` 连续仿真运行中）**：全系统依常设指令 `P8-WO-20261123-STANDING-DIRECTIVE-NOREAL-ORDER` 维持 **`PAPER` 假盘模式**（[`configs/clob_gateway.yaml`](configs/clob_gateway.yaml)，实钱轨道暂停至“统一开通”）。6 站主力盘口被动录盘、`live_p5` 实时预报、`S3-11` 连续假盘决策与延迟撮合（`M4→M5 P18 v1.1→M6 P14→M7→M9 P9/P15`，启用独立 [`PaperSafetyGate`](src/execution/paper_safety_gate.py) 执行单笔 `\$25` 与单站单盘口日 `(station_id, target_date)` `\$250` 门控并采用 6 城 `\$6,000` 初始总资金池）及本地只读 `M10` 实时看板（`127.0.0.1:8765`）持续运行；`2026-11-27/28` 完成四批演进与门控补强（存储节流与 `.jsonl.gz` 原子归档、`M6` 重启审计历史恢复、`P18 v1.1` 静息盘口回退与 `τ` 分级事件调度、`P2 v1.2` `plan_slice` 陡峭尾档预冻结感知修复与 `P14` 费率缓冲冻结）。`F-2 LOCKED`（[`src/pricing/`](src/pricing/)）保持严格冻结不动。
+> **[2026-12-02 已对齐 [`STATUS.md`](STATUS.md)、[`PROJECT_TASKS.md`](docs/PROJECT_TASKS.md) 与 [`PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md`](docs/audit/PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md)（`DONE = 27/33`；去 `P8` 化主台账）]**：
+> - **当前实盘前产线态势（`S3-11` 假盘下单已停机止损，上游采集与只读看板保持运行）**：主干已于 `aeb3287` 闭合 [`#196`](https://github.com/oasislin/Poly2/issues/196)/[`#197`](https://github.com/oasislin/Poly2/issues/197)（全库基线 `1307 passed, 11 skipped, 0 failed`），并于 `348e5f2` 闭合 [`#198`](https://github.com/oasislin/Poly2/issues/198)（`243` 项子系统回归全过）及 `77adcfe` 归档 `EXP1 / EXP2` 工件。全系统依常设指令 `P8-WO-20261123-STANDING-DIRECTIVE-NOREAL-ORDER` 维持 **`execution_mode = PAPER`**（[`configs/clob_gateway.yaml`](configs/clob_gateway.yaml)，实钱轨道禁止触发）；经 `2026-12-01 ~ 2026-12-02` `PAPER` 亏损独立复核（`n=5,526` 去重报价下现行模型 `Brier=0.09830` 显著劣于市场卖一 `0.06756`）、`F1–F5` 可行性判定及 **实验 1 / 实验 2** 双轨证伪后，**已停止 [`run_s311_offline_scheduler.py`](scripts/run_s311_offline_scheduler.py) 连续假盘下单进程**，**继续保留 6 站 `M3 P13` 被动录盘、`M1/M2 live_p5` 实时预报及本地只读 `M10` 看板（`127.0.0.1:8765`）持续沉淀市场语料**。`F-2 LOCKED`（[`src/pricing/`](src/pricing/)）与 `evidence/` 保持严格冻结不动。
 > - **历史基线记录（保留不改）**：`2026-11-17` 收敛内核 `v1.1`（`T5` 取消、`$10,000 / $500 站限 / k₀=2`、`w=B2 + φ=Edge 感知 POV`）及 `[P7-DOC-RECON]` 主干基线 `5c4a4c9`（PR #132 W1 合流，`1006 passed, 10 skipped, 0 failed`）。
 
 > 📌 **核心文档与导航入口**：  
 > • **唯一实时任务台账（`v1.0`）**：[`docs/PROJECT_TASKS.md`](docs/PROJECT_TASKS.md)（`P8` 阶段归档快照：[`P8-PROJECT-TASKS`](docs/audit/P8-PROJECT-TASKS_全量任务分解台账.md)） ｜ **离线可视化看板**：[`progress_board.html`](docs/audit/progress_board.html)  
+> • **`2026-12-02` 实证与收口总览**：[`PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md`](docs/audit/PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md) ｜ [`F1–F5 可行性判定`](docs/audit/投注设计可行性判定_F1-F5_20261201.md) ｜ [`EXP1 报告`](docs/audit/EXP1_返修与重跑验收报告_20261202.md) ｜ [`EXP2 报告`](docs/audit/EXP2_实况脉冲盘口时延与确定性套利检验报告_20261202.md)  
 > • **业务方案与十模块协议索引（`v3.0`）**：[`项目方案 (v3.0)`](docs/项目方案和执行文档/项目方案%20(v3.0)：Polymarket%20温度市场量化投注系统.md#8-模块地图与协议层总索引v30-后-α-十模块静态结构与-p1p19-契约--2026-11-18-当前决策) ｜ **决策与执行接口（`v1.2`）**：[`P8-T4-M4M5-INTERFACE_决策与执行接口规格.md`](docs/audit/P8-T4-M4M5-INTERFACE_决策与执行接口规格.md)  
-> • **算法四单设计（`v0.3`）**：[`P8-T8-ALGO4-DESIGN`](docs/audit/P8-T8-ALGO4-DESIGN_算法四单工程设计书_v0.3.md) ｜ **制度合龙规范（`D-6`）**：[`P8-D6-POLICY-CLOSURE v1.0`](docs/audit/P8-D6-POLICY-CLOSURE_制度合龙与标定规范_v1.0.md) ｜ **监控页设计（`M10`）**：[`P8-M10-DESIGN`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md)  
-> • **资金配置与参数账本（`v1.1`）**：[`P8-CAPITAL-CONFIG`](docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md) ｜ **执行设计 `w/φ`**：[`P8-EXECUTION-DESIGN v1.0`](docs/audit/P8-EXECUTION-DESIGN_w与phi设计与决策记录_v1.0.md) ｜ **静态事实档案**：[`P8-FACTS-LEDGER`](docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md)  
-> • **项目历史状态与路线图**：[`STATUS.md`](STATUS.md) ｜ [`docs/ROADMAP.md`](docs/ROADMAP.md) ｜ [`P8-GLOBAL-MAP`](docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md) ｜ [`docs/SEALING_GATE.md`](docs/SEALING_GATE.md)
+> • **算法四单设计（`v0.3`）**：[`P8-T8-ALGO4-DESIGN`](docs/audit/P8-T8-ALGO4-DESIGN_算法四单工程设计书_v0.3.md) ｜ **制度合龙规范（`D-6`）**：[`P8-D6-POLICY-CLOSURE v1.0`](docs/audit/P8-D6-POLICY-CLOSURE_制度合龙与标定规范_v1.0.md) ｜ **监控页设计（`M10 v1.3`）**：[`P8-M10-DESIGN`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md)  
+> • **资金配置与参数账本（`v1.1`）**：[`P8-CAPITAL-CONFIG`](docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md) ｜ **执行设计 `w/φ`**：[`P8-EXECUTION-DESIGN v1.0`](docs/audit/P8-EXECUTION-DESIGN_w与phi设计与决策记录_v1.0.md) ｜ **静态事实档案（`v0.4`）**：[`P8-FACTS-LEDGER`](docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md)  
+> • **项目状态与路线图**：[`STATUS.md`](STATUS.md) ｜ [`docs/ROADMAP.md (v1.4.4)`](docs/ROADMAP.md) ｜ [`P8-GLOBAL-MAP (v1.5)`](docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md) ｜ [`docs/SEALING_GATE.md`](docs/SEALING_GATE.md)
 
 > 🚩 **【法定运行旗状态（对齐 main 现实）】**：  
 > 1. `KMIA_12h`：状态 `COMPLETED_ECE_FLAGGED`（加权 ECE = `0.018318` 越线 0.0100；经 MODEL_SCORECARD 与裁决令判为红级禁投 0.0x）；  
@@ -25,7 +26,8 @@
 
 1. **赚钱逻辑与市场定位（`D-1 / D-2 / D-5`）**：
    - **目标式**：$\text{edge} = \text{我们的校准分布} - \text{市场隐含概率} - \text{摩擦（价差} + \text{冲击} + \text{安全垫）}$；参照系为市场价格而非绝对真值，**盈利性尚未实测（三项假设全部待真实盘口数据检验）**；
-   - **市场微观结构**：天气盘深度低、散户为主（`> 70%`，出处待入档），做市商属收费通道而非对手；仓位上限自改版首日起按**盘口深度倒推**，以持有至结算为主，采用**概率驱动退出**（不设主观价格阈值）与**多次、少金额、中频扫描**。
+   - **市场微观结构**：天气盘深度低、散户为主（`> 70%`，出处待入档），做市商属收费通道而非对手；仓位上限自改版首日起按**盘口深度倒推**，以持有至结算为主，采用**概率驱动退出**（不设主观价格阈值）与**多次、少金额、中频扫描**；
+   - **`[2026-12-02 实证检验后注]`**：`11-27 ~ 11-30` 全市场去重报价（`n=5,526`）实证显示，现行 `GEFS` 模型 `Brier = 0.09830` 显著劣于市场卖一 `0.06756`；高“散户占比”实指钱包人头数而非成交流量，核心价位盘口相当有效；**`EXP1`**（`n=5,105`，`NBM/HRRR/IFS`）与 **`EXP2`**（`226` 次 `AWC` 脉冲）亦均未跑赢市场或套利窗口为 `0/0`，现已停跑假盘下单并转入离线可行性重审（详见 [`2026-12-02` 总结报告](docs/audit/PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md)）。
 2. **生产真实形态与基准澄清（`D-3`）**：
    - 系统真实生产形态为：**`GFS` 翻译层（全程） + 桥收敛层（临近激活） + `G-15` 结算口径适配**；由 $\max$ 恒等式驱动，日内条件分布天然呈现 **“点质量（不创新高原子 `p_stay`）+ 条件超越”** 形态；
    - **澄清入档**：生产线自始至终消费 `GFS` 预报；检验 C 中的气候学先验仅属离线实验隔离对照，**严禁在任何改版收益预期中引用该对照下的 `−48.3%`**。
@@ -111,8 +113,8 @@
 | **Phase 5: 审计工具重构** | **Layer 2 门禁立法与测试基线大筑底**<br>• 可靠度工具重构（S1~S5 盲测、20 桶分桶合并算法防凑答案审计）<br>• 全库 987 项测试基线（10 skipped, 0 failed）建立 | **100%** | `standalone_reliability_check.py`<br>测试基线 987 项全绿 |
 | **Phase 6: 双城封盘** | **双城 TMax 24 时间格 (96 季节格) 全网格 Block-CV 审计与封盘**<br>• KORD (11/12 Gaussian + 1 JSU) 封卷于 `COMPLETED_SEALED`<br>• KMIA (10/12 JSU + 1 EVT + 1 Split) 封卷于 `COMPLETED_SEALED_FLAGGED`<br>• 合流入主干基线 `6fe386c`（PR #129） | **100% 封卷** | `evidence/p6_tmax_methodology_closure.md`<br>双城 96 季节格审计汇总表 |
 | **Phase 7: 过渡态 (历史锚点)** | **长线路线图入册与三波次战略推进 (PR #130 合流至 `2975ec1`)**<br>• **W1**: `P6-POOL-PHASE` 已封卷合流（`5c4a4c9`），运行旗 2 已拔除<br>• **W2 / Task 08**: `F-2 LOCKED` 定价内核（`sigma_adj.py` / `penetration_probe.py`）已封盘 | **W1 封卷 / F-2 锁定** | [`STATUS.md`](STATUS.md)<br>[`docs/ROADMAP.md`](docs/ROADMAP.md)<br>[`docs/HANDOVER_P7.md`](docs/HANDOVER_P7.md) |
-| **Phase 8+: 后 α 十模块与连续假盘 (`2026-11-28` 当前)** | **十模块 `M1–M10` 与 `P1–P19` 协议体系落地（`DONE = 27/33`）**<br>• 切片 1 全闭合；切片 2 `S2-01`（6 站双侧录盘）、`S2-02`（`friction_median=0.071645`）、`S2-03 D-6`、`S2-04 P10`、`S2-05` 看板、`S2-06 G-5`、`S2-07` 告警全闭合<br>• 切片 3 完成 `S3-01..S3-10 / S3-13 / S3-14 / S3-17`；`PAPER` 6 站实时预报、连续决策撮合（`00:05Z` 日切容错修复）、审计恢复与只读 `M10` 监控服务持续运行中 | **27/33 已闭合** | [`PROJECT_TASKS.md`](docs/PROJECT_TASKS.md)<br>[`progress_board.html`](docs/audit/progress_board.html)<br>[`P8-D6-POLICY-CLOSURE`](docs/audit/P8-D6-POLICY-CLOSURE_制度合龙与标定规范_v1.0.md) |
-| **交易与执行引擎 (`M4–M7/M9/M10`)** | `DeterministicDecider`、`plan_slice (P2 v1.2)`、`ReplayMatcher (P18 v1.1)`、`BankrollManager (P14/P15)` 与 `M9SettlementEngine` 全量上线于 `PAPER` 轨；`S3-05b` CLOB 网关已交付，`S3-15` 真钱试单依业主常设指令暂停至“统一开通” | **`PAPER` 连续仿真运行中** | [`P8-T4-M4M5-INTERFACE`](docs/audit/P8-T4-M4M5-INTERFACE_决策与执行接口规格.md)<br>[`P8-M10-DESIGN`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md) |
+| **Phase 8+: 后 α 十模块与实证停机重审 (`2026-12-02` 当前)** | **十模块 `M1–M10` 与 `P1–P19` 协议体系落地（`DONE = 27/33`，代码基线 `348e5f2` / 验证工件 `77adcfe`）**<br>• 切片 1/2 全闭合（含 `S2-01` 6 站双侧录盘、`S2-02 friction_median=0.071645`）<br>• 切片 3 完成 `S3-01..S3-10 / S3-13 / S3-14 / S3-17` 并闭合 `#188–#198`；`12-01/02` 完成 `PAPER` 亏损全市场复核、`F1–F5` 判定及 **`EXP1 / EXP2`** 双轨证伪后停止假盘下单，保留 `M3/P5/M10` 持续采集与展示 | **27/33 已闭合（`S3-11` 停机）** | [`PROJECT_TASKS.md`](docs/PROJECT_TASKS.md)<br>[`progress_board.html`](docs/audit/progress_board.html)<br>[`2026-12-02` 总结报告](docs/audit/PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md) |
+| **交易与执行引擎 (`M4–M7/M9/M10`)** | `DeterministicDecider`、`plan_slice (P2 v1.2)`、`ReplayMatcher (P18 v1.1)`、`BankrollManager (P14/P15)` 与 `M9SettlementEngine` 已完成 `PAPER` 联调上线；`2026-12-02` 起 **`S3-11` 假盘下单已停机止损**（仅留 `M3/P5/M10` 运行），`S3-15` 真钱试单依常设指令持续冻结 | **`S3-11` 已停机（`M3/P5/M10` 运行）** | [`P8-T4-M4M5-INTERFACE`](docs/audit/P8-T4-M4M5-INTERFACE_决策与执行接口规格.md)<br>[`P8-M10-DESIGN`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md) |
 
 ---
 
@@ -136,7 +138,7 @@
 4. **验证与审计体系（继承替代条款）**：
    - 原“三重验收标准”已由 **P5/P6 生产审计体系全面继承替代**；
    - **法定硬门禁**：交易窗口加权 **$\text{ECE} \le 0.0100$**（20 桶 $\times$ 5% 等宽分桶，样本数 $n < 30$ 且 $\bar{p}$ 最接近的相邻非空桶合并；该值为交易侧内部治理口径，最终生产交易门尚待标定，非气象层强制拦截）；
-   - **全库测试基线**：全量 **1006 项测试全绿** 护航（10 skipped, 0 failed），代码交付零回归。
+   - **全库测试基线**：Phase 7 历史门禁基线为 **1006 项全绿**（10 skipped, 0 failed）；截至 `aeb3287` 当前全库回归基线为 **`1307 passed, 11 skipped, 0 failed`**，代码交付零回归。
    - **2019 独立盲测评估尺子 V1.0 → V2.0 演进（换尺子、不重训）**：
      - *V1.0 盲测尺*（2019 双城 KORD/KMIA × 11 lead = 22 格首次结算）：套用五道固定工程带——KS p≥0.05、7 档 ±3°F 自定窗 ECE、$s_{\text{oos}}$ 固定对称带 [0.85, 1.15]、PIT 均值∈[0.46,0.54]、90% 覆盖∈[0.83,0.95]；22 格仅 7 格全过，含 CV 平均带套单年、对称带不符 F 偏态、KS 功效弱、自定窗漏检尾部等口径缺陷。
      - *V2.0 盲测尺*（工单 P4-BLIND-AUDIT-V2R01，终审四项通过、闭环）：① $s_{\text{oos}}$ 由残差 lag-1 自相关 $\rho_1$ 算 $N_{\text{eff}}$，出 Finf / Fstd 两套动态非对称 95% 带并列（不设单一法定）；② 均匀性改 KS + CvM 方案乙（仅两者 p<0.05 同时显著才否决）；③ ECE 改 11 档市场梯子（左 catch-all + 9 个 2°F 档 + 右 catch-all）档级直接可靠性 ECE，并并列 10/20 概率等宽桶敏感性；④ 补 PIT 方差（理论 1/12）与 10 档直方图形态。终审实测：finf_in 11/22、fstd_in 19/22、reject_uniform 0/22、四口径 ECE 全 <5%、PIT 方差贴 1/12。
@@ -222,7 +224,7 @@ python scripts/run_poly_pipeline.py predict --station KORD --date 2026-10-10 --t
 python scripts/standalone_reliability_check.py --help
 ```
 
-### 4. 当前 `PAPER` 假盘运维、看板校验与本地 `M10` 监控
+### 4. 当前采集运维、看板校验与本地 `M10` 监控（`S3-11` 假盘下单已于 `2026-12-02` 停机）
 ```bash
 # 1. 校验唯一任务台账与离线进度看板字节级一致性
 python3 scripts/render_progress_board.py --check
@@ -241,7 +243,7 @@ python3 scripts/archive_audit_logs.py --audit-root data/audit_logs/PAPER
 项目采用严格的测试护航纪律，任何交付必须附带回归测试证据：
 
 ```bash
-# 1. 运行全量测试套件 (全库 987 项基线测试: 987 passed, 10 skipped, 0 failed)
+# 1. 运行全量测试套件 (截至 aeb3287 全库回归: 1307 passed, 11 skipped, 0 failed)
 pytest -q
 
 # 2. 运行单测与集成测试
@@ -256,18 +258,22 @@ RUN_NETWORK_TESTS=1 pytest tests/unit/data_acquisition/test_gefs_fetcher.py::tes
 ## 核心文档索引
 
 - **唯一实时任务台账（`v1.0`）**：[`docs/PROJECT_TASKS.md`](docs/PROJECT_TASKS.md)（[离线进度看板](docs/audit/progress_board.html) · `P8` 历史封存见 [`P8-PROJECT-TASKS`](docs/audit/P8-PROJECT-TASKS_全量任务分解台账.md)）
+- **`2026-12-01 ~ 2026-12-02` 亏损诊断、`F1–F5` 可行性与双轨验证档案**：
+  - [`PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md`](docs/audit/PAPER阶段亏损诊断与EXP1-EXP2验证总结报告_20261202.md)（收工总览 + SHA-256 索引）
+  - [`PAPER亏损诊断独立复核与全市场检验报告_20261201.md`](docs/audit/PAPER亏损诊断独立复核与全市场检验报告_20261201.md) ｜ [`投注设计可行性判定_F1-F5_20261201.md`](docs/audit/投注设计可行性判定_F1-F5_20261201.md)
+  - [`EXP1_返修与重跑验收报告_20261202.md`](docs/audit/EXP1_返修与重跑验收报告_20261202.md) ｜ [`EXP2_实况脉冲盘口时延与确定性套利检验报告_20261202.md`](docs/audit/EXP2_实况脉冲盘口时延与确定性套利检验报告_20261202.md)
 - **决策与执行接口规格（`v1.2` · 含 `P2 v1.2 / P18 v1.1`）**：[`docs/audit/P8-T4-M4M5-INTERFACE_决策与执行接口规格.md`](docs/audit/P8-T4-M4M5-INTERFACE_决策与执行接口规格.md)
 - **算法四单工程设计书（`v0.3` · 含 `2026-11-28` 增量）**：[`docs/audit/P8-T8-ALGO4-DESIGN_算法四单工程设计书_v0.3.md`](docs/audit/P8-T8-ALGO4-DESIGN_算法四单工程设计书_v0.3.md)
-- **监控页业务逻辑设计说明（`M10` · 含 5 项一致性核验）**：[`docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md)
+- **监控页业务逻辑设计说明（`M10 v1.3` · 含 5 项一致性核验）**：[`docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md`](docs/audit/P8-M10-DESIGN_监控页业务逻辑设计说明_v1.0.md)
 - **制度合龙与标定规范（`D-6 v1.0`）**：[`docs/audit/P8-D6-POLICY-CLOSURE_制度合龙与标定规范_v1.0.md`](docs/audit/P8-D6-POLICY-CLOSURE_制度合龙与标定规范_v1.0.md)
 
 - **内核架构档案（`v1.1` · `2026-11-17`）**：[`docs/audit/P8-KERNEL-CONSENSUS_内核讨论定稿_v1.0_20261116.md`](docs/audit/P8-KERNEL-CONSENSUS_内核讨论定稿_v1.0_20261116.md)
-- **资金参数配置与参数账本（`v1.0` · `2026-11-17`）**：[`docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md`](docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md)
+- **资金参数配置与参数账本（`v1.1` · `2026-11-22 / 11-28`）**：[`docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md`](docs/audit/P8-CAPITAL-CONFIG_资金参数配置_v1.0.md)
 - **`w` 与 `φ` 执行设计与决策记录（`v1.0` · `2026-11-17`）**：[`docs/audit/P8-EXECUTION-DESIGN_w与phi设计与决策记录_v1.0.md`](docs/audit/P8-EXECUTION-DESIGN_w与phi设计与决策记录_v1.0.md)
-- **Polymarket 静态事实档案（`v0.2` · `2026-11-18`）**：[`docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md`](docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md)
+- **Polymarket 静态事实档案（`v0.4` · `2026-11-19`）**：[`docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md`](docs/audit/P8-FACTS-LEDGER_静态事实档案_v0.1.md)
 - **项目实时状态（唯一状态入口）**：[`STATUS.md`](STATUS.md)
-- **战术全局图谱与活队列（`v1.3`）**：[`docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md`](docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md)
-- **战略阶段路线图（`v1.4.0`）**：[`docs/ROADMAP.md`](docs/ROADMAP.md)
+- **战术全局图谱与活队列（`v1.5`）**：[`docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md`](docs/audit/P8-GLOBAL-MAP_项目全局图谱_v1.0_20261113.md)
+- **战略阶段路线图（`v1.4.4`）**：[`docs/ROADMAP.md`](docs/ROADMAP.md)
 - **检验 C 司法级完整档案（含 `2019-SEALED-001`）**：[`docs/audit/P8-INSPECTION-C-FULL-DOSSIER_20261114.md`](docs/audit/P8-INSPECTION-C-FULL-DOSSIER_20261114.md)
 - **备选架构立项与机制分析（已对齐内核 v1.0）**：[`docs/audit/P8-BETA-GAMMA-PROPOSAL_备选架构立项报告_20261114.md`](docs/audit/P8-BETA-GAMMA-PROPOSAL_备选架构立项报告_20261114.md)
 - **待确认事项登记册 & 2019 消费台账**：[`docs/audit/P8-ALGO-REVIEW_待确认事项登记册_20261113.md`](docs/audit/P8-ALGO-REVIEW_待确认事项登记册_20261113.md)

@@ -1,6 +1,8 @@
 # Code Wiki — Polymarket 温度预测与量化套利系统
 
 > 本文档为仓库级代码百科（Code Wiki），基于主干代码（Phase 7 过渡态，主线基线 `5c4a4c9`，测试基线 `1006 passed, 10 skipped, 0 failed`）静态分析生成，覆盖整体架构、模块职责、关键类与函数、依赖关系与运行方式。生成日期：2026-10-24。
+>
+> **[2026-12-02 历史快照说明]**：本文件为 `2026-10-24 (5c4a4c9)` `Phase 7` 代码静态百科快照（保留原文不回改）。自 `2026-11-18` 起仓库已扩展为后 α 十模块架构（新增 `src/decision/`、`src/execution/`、`src/bankroll/`、`src/audit/`、`src/calibration/`、`src/settlement/`、`src/ui/` 等），截至 `aeb3287` 全库测试基线为 `1307 passed, 11 skipped, 0 failed`；最新模块结构与实时状态请见 [`README.md`](../README.md)、[`STATUS.md`](../STATUS.md) 与 [`docs/PROJECT_TASKS.md`](PROJECT_TASKS.md)。
 
 ---
 
